@@ -269,7 +269,8 @@ or any channel with alpha), and convolution. The convolution kernel is a text bo
 comma-separated rows that you can paste into; fractions like `1/16` work and
 the numbers are re-aligned in columns when you leave the box. Its presets
 follow the selected size (3×3 to 9×9): box blur, Gaussian blur, motion blur,
-**low pass** (a windowed sinc cutting off at half the Nyquist frequency) and
+**low pass** (sinc weights with the cutoff at 1/size cycles per pixel, so
+every tap is used and bigger kernels blur more) and
 **high pass** (the image minus its low pass, around mid-gray, so flat areas
 turn gray and details stand out), plus sharpen, edge detect, emboss and
 Sobel. **Alpha** goes
