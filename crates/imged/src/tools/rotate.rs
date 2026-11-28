@@ -6,7 +6,7 @@
 //! previewed live and applied with Apply / Enter (or when switching tools).
 
 use eframe::egui::{self, Color32, CursorIcon, Painter, Pos2, RichText, Stroke, Ui};
-use imged_core::ops::transform::{effective_scope, plan_rotate, rect_center, rect_corners, scope_pivot, Scope};
+use imged_core::ops::transform::{effective_scope, live_rotate, rect_center, rect_corners, scope_pivot, Scope};
 use imged_core::{Command, Document, Rect, Vec2};
 
 use super::{PointerEvent, PointerKind, Tool, ToolCtx, ToolKind};
@@ -93,10 +93,8 @@ impl RotateTool {
             return;
         }
         self.previewed = Some(key);
-        match plan_rotate(ctx.doc, self.degrees, self.smooth, self.scope, self.anchor) {
-            Some(p) => p.preview(ctx.doc),
-            None => ctx.doc.clear_preview(),
-        }
+        let fx = live_rotate(ctx.doc, self.degrees, self.smooth, self.scope, self.anchor);
+        ctx.doc.set_live(fx);
     }
 
     fn reset(&mut self, ctx: &mut ToolCtx) {

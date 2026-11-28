@@ -33,6 +33,8 @@ pub const DOC_HISTORY_LIMIT: usize = 64;
 pub struct Preview {
     pub pixels: Arc<Pixels>,
     pub offset: (i32, i32),
+    /// Changed in place since a renderer last took it.
+    pub changes: Option<crate::pixels::Changes>,
 }
 
 #[derive(Clone, Debug)]
@@ -82,6 +84,10 @@ pub struct Document {
     /// Like `dirty`, but not clipped to the canvas (for renderers that keep
     /// whole layers, e.g. as GPU textures).
     dirty_unclipped: Option<Rect>,
+    /// A live transform/adjustment preview (drawn by the GPU renderer).
+    live: Option<crate::ops::transform::LiveEffect>,
+    /// `live` was turned into `preview` pixels for a CPU renderer.
+    live_materialized: bool,
     layer_counter: u32,
 }
 
@@ -117,6 +123,8 @@ impl Document {
             revision: 0,
             dirty: Some(Rect::from_size(w, h)),
             dirty_unclipped: Some(Rect::from_size(w, h)),
+            live: None,
+            live_materialized: false,
             layer_counter: 0,
         };
         let id = doc.alloc_id();
@@ -356,24 +364,89 @@ impl Document {
         if let Some(l) = self.layer(id) {
             dirty = dirty.union(&l.bounds());
         }
-        self.preview.insert(id, Preview { pixels, offset });
+        self.preview.insert(id, Preview { pixels, offset, changes: None });
         self.mark_dirty(dirty);
     }
 
-    /// Like [`Document::set_preview`] but only marks `dirty` (canvas coords)
-    /// for re-rendering. Use when the preview differs from the previous one
-    /// only inside `dirty` (live brush strokes).
-    pub fn set_preview_partial(&mut self, id: LayerId, pixels: Arc<Pixels>, offset: (i32, i32), dirty: Rect) {
-        self.preview.insert(id, Preview { pixels, offset });
-        self.mark_dirty(dirty);
+    /// Shows `pixels`, a fresh copy of `from` (whose GPU copy can be
+    /// duplicated instead of uploading), as `id`'s preview.
+    pub fn set_preview_copy(&mut self, id: LayerId, pixels: Arc<Pixels>, offset: (i32, i32), from: &Arc<Pixels>) {
+        let changes = Some(crate::pixels::Changes::copy_of(from, &pixels));
+        self.set_preview(id, pixels, offset);
+        if let Some(p) = self.preview.get_mut(&id) {
+            p.changes = changes;
+        }
     }
 
-    /// Takes a preview out for in-place mutation (put it back with `set_preview`).
+    /// The preview's pixels for changing in place inside `area` (preview
+    /// coordinates). Only `dirty` (canvas coordinates) is redrawn.
+    pub fn preview_mut_in(&mut self, id: LayerId, area: Rect, dirty: Rect) -> Option<&mut Pixels> {
+        self.mark_dirty(dirty);
+        let p = self.preview.get_mut(&id)?;
+        Some(crate::pixels::Changes::edit(&mut p.changes, &mut p.pixels, area))
+    }
+
+    /// Takes a preview out (it stops showing).
     pub fn take_preview(&mut self, id: LayerId) -> Option<Preview> {
         self.preview.remove(&id)
     }
 
+    /// Returns and clears what changed in `id`'s preview since the last call.
+    pub fn take_preview_changes(&mut self, id: LayerId) -> Option<crate::pixels::Changes> {
+        let p = self.preview.get_mut(&id)?;
+        p.changes.take().filter(|c| c.to == Arc::as_ptr(&p.pixels) as usize)
+    }
+
+    /// Whether the live preview is shown as `preview` pixels (CPU renderer).
+    pub fn live_materialized(&self) -> bool {
+        self.live_materialized
+    }
+
+    /// The live preview, if any.
+    pub fn live(&self) -> Option<&crate::ops::transform::LiveEffect> {
+        self.live.as_ref()
+    }
+
+    /// Shows (or with `None` removes) a live preview. Cheap: the effect is
+    /// only described, so it can change every frame.
+    pub fn set_live(&mut self, fx: Option<crate::ops::transform::LiveEffect>) {
+        if fx == self.live {
+            return;
+        }
+        let mut dirty = Rect::default();
+        for e in [&self.live, &fx].into_iter().flatten() {
+            for id in &e.layers {
+                if let Some(l) = self.layer(*id) {
+                    dirty = dirty.union(&e.affected(l.bounds()));
+                }
+            }
+        }
+        if std::mem::take(&mut self.live_materialized) {
+            if let Some(old) = &self.live {
+                for id in &old.layers {
+                    self.preview.remove(id);
+                }
+            }
+        }
+        self.live = fx;
+        self.mark_dirty(dirty);
+    }
+
+    /// For renderers that only draw pixels: turns the live preview into
+    /// `preview` pixels (once per change).
+    pub fn materialize_live(&mut self) {
+        if self.live_materialized {
+            return;
+        }
+        let Some(fx) = self.live.clone() else { return };
+        for (id, px, off) in fx.materialize(self) {
+            self.set_preview(id, Arc::new(px), off);
+        }
+        self.live_materialized = true;
+    }
+
     pub fn clear_preview(&mut self) {
+        self.set_live(None);
         if self.preview.is_empty() {
             return;
         }
@@ -1446,6 +1519,41 @@ impl Document {
     /// Total memory used by layer pixels (excluding history).
     pub fn pixel_bytes(&self) -> usize {
         self.layers.iter().map(|l| l.pixels.byte_size()).sum()
+    }
+
+    /// Memory held by the document's pixels, previews and history (each
+    /// shared buffer counted once).
+    pub fn memory_bytes(&self) -> usize {
+        let mut seen = std::collections::HashSet::new();
+        let mut total = 0;
+        let mut arc = |p: &Arc<Pixels>, total: &mut usize| {
+            if seen.insert(Arc::as_ptr(p) as usize) {
+                *total += p.byte_size();
+            }
+        };
+        let mut patches = std::collections::HashSet::new();
+        let states = std::iter::once(&self.layers).chain(self.undo.iter().chain(&self.redo).map(|e| &e.state.layers));
+        for layers in states {
+            for l in layers {
+                arc(&l.pixels, &mut total);
+                for p in l.history.undo.iter().chain(&l.history.redo) {
+                    if !patches.insert(Arc::as_ptr(p) as usize) {
+                        continue;
+                    }
+                    match &p.kind {
+                        crate::layer::PatchKind::Region { before, after, .. } => total += before.byte_size() + after.byte_size(),
+                        crate::layer::PatchKind::Full { before, after } => {
+                            arc(&before.0, &mut total);
+                            arc(&after.0, &mut total);
+                        }
+                    }
+                }
+            }
+        }
+        for p in self.preview.values() {
+            arc(&p.pixels, &mut total);
+        }
+        total + self.selection.as_ref().map_or(0, |m| m.data.len() * 4)
     }
 
     /// The deepest layer depth in the document.

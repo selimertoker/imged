@@ -18,6 +18,8 @@ serde_json = "1"
 shell-words = "1"
 # Casting pixel data and shader parameters to bytes for the GPU renderer.
 bytemuck = { version = "1", features = ["derive"] }
+# Half-precision floats for 16-bit and float layer textures.
+half = { version = "2", features = ["bytemuck"] }
 
 [dev-dependencies]
 # Waiting for the headless GPU device in the renderer test.

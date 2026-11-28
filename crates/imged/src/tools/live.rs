@@ -70,20 +70,19 @@ impl LivePaint {
         if region.is_empty() {
             return;
         }
-        let mut arc = match doc.take_preview(self.id) {
-            Some(p) => p.pixels,
-            None => Arc::new((*self.base).clone()),
-        };
-        let px = Arc::make_mut(&mut arc);
-        px.paste(&self.base.crop(region), region.x, region.y);
-        for (m, c) in parts {
-            paint_mask(px, None, m, region, *c, mode);
-        }
         self.touched = self.touched.union(&region);
         let dirty = region.translate(self.offset.0, self.offset.1);
         // The first update also covers the old layer area (the preview replaces it).
         let dirty = if Arc::ptr_eq(&self.orig, &self.base) { dirty } else { dirty.union(&self.orig_bounds()) };
-        doc.set_preview_partial(self.id, arc, self.offset, dirty);
+        if !doc.preview.contains_key(&self.id) {
+            // Starts as a copy of the base (on the GPU too).
+            doc.set_preview_copy(self.id, Arc::new((*self.base).clone()), self.offset, &self.base);
+        }
+        let Some(px) = doc.preview_mut_in(self.id, region, dirty) else { return };
+        px.paste(&self.base.crop(region), region.x, region.y);
+        for (m, c) in parts {
+            paint_mask(px, None, m, region, *c, mode);
+        }
     }
 
     fn orig_bounds(&self) -> Rect {

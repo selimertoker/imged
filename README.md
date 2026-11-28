@@ -246,7 +246,8 @@ flattened into one level; masks, blend modes and effects in files from other
 programs are not applied). PSD has one bit depth per file, so a project is
 saved at its deepest layer's depth (8-bit, 16-bit or 32-bit float), and on
 reopening every layer has that depth. Open projects are autosaved every
-minute when they have changed, to a folder with a random name that is
+minute when they have changed (in the background, never in the middle of a
+stroke or drag), to a folder with a random name that is
 different for every running copy of imged, such as
 `/tmp/imged-autosave-3f9c1a7e/` (File menu shows the exact one). The title bar shows
 `*` while there are unsaved changes.
@@ -295,19 +296,40 @@ field, so typing "12" in a field whose minimum is 3 works.
 The canvas is drawn by `GpuRenderer` (`renderer_gpu.rs`, `gpu.wgsl`), on the
 same wgpu device as the window:
 
-* Every visible layer (or its live preview) is kept in a GPU texture, so an
-  edit uploads only the changed rectangle. 8-bit layers are `Rgba8Unorm`;
-  16-bit and float layers are `Rgba32Float`, so HDR values are kept.
+* Every layer (hidden ones too) and every preview is kept in a GPU texture.
+  Edits record what they changed, so only that is uploaded: a brush dab
+  sends a few hundred pixels, a move sends nothing. When an edit gives a
+  layer a new buffer (copy on write, e.g. a buffer shared with the undo
+  history), the old texture is reused or copied on the GPU instead of
+  uploading the whole layer again. 8-bit layers are `Rgba8Unorm`; 16-bit and
+  float layers are `Rgba16Float` (half precision), so HDR values are kept at
+  8 bytes a pixel.
 * A shader draws the layers bottom to top into a premultiplied 16-bit float
   canvas with "over" blending. A filter layer reads what is below and writes
-  the filtered result into a second canvas texture, so filter layers (and
-  their masks and opacity) work exactly as on the CPU.
+  the filtered result into a second canvas texture (only allocated while
+  there are filter layers), so filter layers (and their masks and opacity)
+  work exactly as on the CPU.
+* **Live previews on the GPU.** While you drag the Rotate, Resize, Warp,
+  Perspective or Shear tools, or move the color sliders, nothing is computed
+  on the CPU: the document only holds a description of the preview (a
+  homography, or the adjustments, plus the selection), and the shader draws
+  the layer through it, with the same bilinear or nearest sampling as the
+  final result. Applying computes the full-quality result once. The CPU
+  renderer turns the same description into pixels instead.
 * A display pass applies the view exposure and sRGB encoding into an 8-bit
   texture with mipmaps: smooth when zoomed out, crisp pixels when zoomed in.
+* **Thumbnails** are made on the GPU, after each finished operation (not
+  during strokes or drags): each changed layer is halved level by level,
+  like mipmaps, down to 64 px, and group thumbnails are drawn from their
+  members' small versions.
+* The status bar shows the memory in use: **RAM** for the image, previews
+  and undo history (shared pixels counted once), **GPU** for the textures.
 
 The CPU compositor stays the reference: a test renders a document with
 8/16-bit and float layers, offsets, opacity and filter layers on both and
-checks they match within 1–3 levels out of 255. **View → GPU rendering**
+checks they match within 1–3 levels out of 255. Other tests check that each
+live preview (with and without a selection) matches the CPU's, and that a
+painting stroke uploads exactly the painted pixels. **View → GPU rendering**
 (remembered) switches back to the CPU renderer, whose 512 px tiles are
 re-composited where the image changed.
 
@@ -339,7 +361,7 @@ crates/
   imged-core/   headless library, no GUI dependencies
     pixel.rs      Channel trait (u8/u16/f32), Depth, alpha math
     buffer.rs     Buffer<T: Channel>, generic pixel storage
-    pixels.rs     Pixels enum (runtime depth) + dispatch!/map_pixels! macros
+    pixels.rs     Pixels enum (runtime depth) + dispatch!/map_pixels! macros, Changes (upload tracking)
     layer.rs      Layer, per-layer pixel patches (region / full; object changes)
     object.rs     shape and text layers: the object and its rendering
     accel.rs      hook for accelerators (GPU convolution / resize), CPU fallback
@@ -359,7 +381,8 @@ crates/
     persist.rs    remembered settings (~/.local/share/imged/settings.json)
     actions.rs    Action enum, Chord, KeyResolver trait, default Keymap
     renderer.rs   CanvasRenderer trait, CpuTiledRenderer (512 px tiles, dirty rects)
-    renderer_gpu.rs, gpu.wgsl   GpuRenderer: layers as wgpu textures, composited in a shader
+    renderer_gpu.rs, gpu.wgsl   GpuRenderer: layers as wgpu textures, composited in a shader;
+                  live previews and thumbnails drawn on the GPU
     gpu_filters.rs, gpu_filters.wgsl   compute-shader convolution and resize (imged_core::accel)
     tools/        Tool trait + one module per tool; LivePaint previews
     ui/           color, layers, filters panels, dialogs, widgets (painted icons),
@@ -414,9 +437,12 @@ layer pixels and history patches are `Arc`-shared (copy-on-write).
   and 32-bit layer channels itself.
 * Painting tools don't clip to the selection yet; the selection is used by
   filters, transforms, cutting/copying and cropping.
-* Thumbnails refresh about three times a second during edits.
-* Besides displaying the canvas, only convolution and resizing run on the
-  GPU; other edits and exports run on the CPU.
+* Thumbnails show the layer as of the last finished operation.
+* A transform preview of the whole image (Apply to: Image) shows the layers
+  turning inside the current canvas; the canvas grows when you apply.
+* Besides displaying the canvas, live previews and thumbnails, only
+  convolution and resizing run on the GPU; applying other edits and
+  exporting run on the CPU.
 * Images bigger than the GPU's buffer limits are filtered on the CPU.
 * Canvases or layers larger than the GPU's texture limit (usually 8192 or
   16384 px) are displayed with the CPU renderer.

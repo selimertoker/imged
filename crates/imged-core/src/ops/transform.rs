@@ -296,10 +296,33 @@ fn resample_axis(
 // ----- homography --------------------------------------------------------
 
 /// 3x3 projective transform, row-major.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Homography(pub [f64; 9]);
 
 impl Homography {
+    /// x' = a·x + b·y + c,  y' = d·x + e·y + f
+    pub fn affine(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) -> Homography {
+        Homography([a, b, c, d, e, f, 0.0, 0.0, 1.0])
+    }
+
+    /// The transform undoing this one.
+    pub fn inverse(&self) -> Option<Homography> {
+        let m = &self.0;
+        let c = [
+            m[4] * m[8] - m[5] * m[7],
+            m[2] * m[7] - m[1] * m[8],
+            m[1] * m[5] - m[2] * m[4],
+            m[5] * m[6] - m[3] * m[8],
+            m[0] * m[8] - m[2] * m[6],
+            m[2] * m[3] - m[0] * m[5],
+            m[3] * m[7] - m[4] * m[6],
+            m[1] * m[6] - m[0] * m[7],
+            m[0] * m[4] - m[1] * m[3],
+        ];
+        let det = m[0] * c[0] + m[1] * c[3] + m[2] * c[6];
+        (det.abs() > 1e-15).then(|| Homography(c.map(|v| v / det)))
+    }
+
     /// Transform mapping `from[i]` to `to[i]` for four point pairs.
     pub fn from_points(from: [Vec2; 4], to: [Vec2; 4]) -> Option<Homography> {
         // Solve A h = b for h = (h0..h7), h8 = 1.
@@ -913,6 +936,49 @@ pub fn warp_targets(doc: &mut Document, label: &'static str, quad: [Vec2; 4], sc
 mod tests {
     use super::*;
 
+    /// The live preview (materialized on the CPU) shows what committing gives.
+    #[test]
+    fn live_effects_match_plans() {
+        use crate::composite::composite_document;
+        use crate::Depth;
+        let mut doc = Document::new(60, 50, Depth::U8, None);
+        let id = doc.add_layer();
+        doc.layer_mut(id).unwrap().pixels = std::sync::Arc::new(Pixels::from_f32(
+            &Buffer::from_fn(30, 20, |x, y| [x as f32 / 30.0, y as f32 / 20.0, 0.5, 1.0]),
+            Depth::U8,
+        ));
+        doc.layer_mut(id).unwrap().offset = (12, 14);
+        doc.set_active(id);
+        let quad = [Vec2::new(10.0, 12.0), Vec2::new(45.0, 16.0), Vec2::new(44.0, 36.0), Vec2::new(14.0, 33.0)];
+        for sel in [false, true] {
+            if sel {
+                doc.selection = Some(std::sync::Arc::new(Mask::full(Rect::new(15, 15, 12, 10))));
+            }
+            let scope = if sel { Scope::Selection } else { Scope::Layer };
+            for (plan, fx) in [
+                (plan_rotate(&doc, 30.0, true, scope, None), live_rotate(&doc, 30.0, true, scope, None)),
+                (plan_warp(&doc, "Tilt", quad, scope), live_warp(&doc, quad, scope)),
+            ] {
+                let all = doc.canvas_rect();
+                plan.unwrap().preview(&mut doc);
+                let a = composite_document(&doc, all);
+                doc.clear_preview();
+                doc.set_live(fx);
+                doc.materialize_live();
+                let b = composite_document(&doc, all);
+                doc.clear_preview();
+                // Premultiplied, so faint edge pixels count by their coverage.
+                let pm = |d: &[f32], i: usize, k: usize| if k == 3 { d[i * 4 + 3] } else { d[i * 4 + k] * d[i * 4 + 3] };
+                let worst = (0..a.data.len() / 4)
+                    .flat_map(|i| (0..4).map(move |k| (i, k)))
+                    .map(|(i, k)| (pm(&a.data, i, k) - pm(&b.data, i, k)).abs())
+                    .fold(0.0, f32::max);
+                // The plans clip the faint antialiased fringe at their output rect.
+                assert!(worst < 0.05, "selection {sel}: differs by {worst}");
+            }
+        }
+    }
+
     fn numbered(w: u32, h: u32) -> Buffer<f32> {
         Buffer::from_fn(w, h, |x, y| [x as f32, y as f32, 0.0, 1.0])
     }
@@ -1015,4 +1081,169 @@ mod tests {
         assert_eq!((d.width, d.height), (2, 4));
         assert_eq!(d.layers[0].bounds(), Rect::new(0, 0, 2, 4));
     }
+}
+
+/// A live preview described instead of computed: the affected layers, a
+/// canvas-space transform and/or color adjustments, optionally limited to
+/// the selection. The GPU renderer draws it straight from the layers'
+/// textures every frame; [`LiveEffect::materialize`] computes the same
+/// picture on the CPU (for the CPU renderer). Committing still computes the
+/// full-quality result (`Plan::apply`, `Command::Filter`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveEffect {
+    pub layers: Vec<LayerId>,
+    /// Where each layer pixel goes (canvas coordinates), and back.
+    pub forward: Option<Homography>,
+    pub inverse: Option<Homography>,
+    /// Bilinear sampling (else nearest).
+    pub smooth: bool,
+    pub adjust: Option<crate::ops::filters::Adjustments>,
+    /// Selection scope: only the selected part is transformed (laid over
+    /// the rest) or adjusted (blended by the coverage).
+    pub selection: Option<std::sync::Arc<Mask>>,
+}
+
+impl LiveEffect {
+    fn new(doc: &Document, scope: Scope, layers: Vec<LayerId>) -> LiveEffect {
+        let selection = if effective_scope(doc, scope) == Scope::Selection { doc.selection.clone() } else { None };
+        LiveEffect { layers, forward: None, inverse: None, smooth: true, adjust: None, selection }
+    }
+
+    fn warp(doc: &Document, scope: Scope, forward: Homography, smooth: bool) -> Option<LiveEffect> {
+        let mut fx = LiveEffect::new(doc, scope, scope_layers(doc, scope));
+        fx.inverse = Some(forward.inverse()?);
+        fx.forward = Some(forward);
+        fx.smooth = smooth;
+        Some(fx)
+    }
+
+    /// Color adjustments on `layers`.
+    pub fn adjust(doc: &Document, scope: Scope, layers: Vec<LayerId>, adjust: crate::ops::filters::Adjustments) -> LiveEffect {
+        let mut fx = LiveEffect::new(doc, scope, layers);
+        fx.adjust = Some(adjust);
+        fx
+    }
+
+    /// Canvas area a layer at `bounds` covers before and after the effect.
+    pub fn affected(&self, bounds: Rect) -> Rect {
+        match self.forward {
+            Some(f) => {
+                let c = rect_corners(bounds.w as f32, bounds.h as f32).map(|p| {
+                    let (x, y) = f.apply(p.x + bounds.x as f32, p.y + bounds.y as f32).unwrap_or((p.x, p.y));
+                    Vec2::new(x, y)
+                });
+                bounds.union(&bounds_of(&c).expand(1))
+            }
+            None => bounds,
+        }
+    }
+
+    /// The pixels the preview shows for each affected layer, computed on
+    /// the CPU (bilinear sampling, like the GPU preview).
+    pub fn materialize(&self, doc: &Document) -> Vec<(LayerId, Pixels, (i32, i32))> {
+        let mut out = Vec::new();
+        for id in &self.layers {
+            let Some(l) = doc.layer(*id) else { continue };
+            if l.is_filter() {
+                continue;
+            }
+            let (px, off) = match (self.inverse, self.forward, self.adjust) {
+                (Some(inv), Some(_), _) => match &self.selection {
+                    None => self.warp_piece(&l.pixels, l.offset, inv),
+                    Some(mask) => {
+                        let Some(pr) = self.piece_rect(l.bounds()) else { continue };
+                        let inside = masked(&l.pixels, l.offset, mask, |m| m);
+                        let piece = inside.crop(Rect::new(pr.x - l.offset.0, pr.y - l.offset.1, pr.w, pr.h));
+                        let rest = masked(&l.pixels, l.offset, mask, |m| 1.0 - m);
+                        let (tp, toff) = self.warp_piece(&piece, (pr.x, pr.y), inv);
+                        let views = [
+                            crate::composite::LayerView::pixels(&rest, l.offset, 1.0),
+                            crate::composite::LayerView::pixels(&tp, toff, 1.0),
+                        ];
+                        let area = l.bounds().union(&Rect::new(toff.0, toff.1, tp.width(), tp.height()));
+                        let merged = Pixels::from_f32(&crate::composite::composite_views(&views, area, None), l.depth());
+                        (merged, (area.x, area.y))
+                    }
+                },
+                (_, _, Some(adj)) => {
+                    let f = crate::ops::filters::Filter::Adjust(adj);
+                    let scope = if self.selection.is_some() { Scope::Selection } else { Scope::Layer };
+                    (crate::command::filtered(l, &f, scope, self.selection.as_deref()), l.offset)
+                }
+                _ => continue,
+            };
+            out.push((*id, px, off));
+        }
+        out
+    }
+
+    /// The part of a layer (canvas space) a warp moves: the whole layer, or
+    /// with a selection, where the layer and the selection overlap.
+    pub fn piece_rect(&self, layer: Rect) -> Option<Rect> {
+        let r = match &self.selection {
+            None => layer,
+            Some(m) => layer.intersect(&m.bounds()?),
+        };
+        (!r.is_empty()).then_some(r)
+    }
+
+    /// Where a warped piece lands (canvas space): drawing is clipped to it.
+    pub fn warp_out(&self, piece: Rect) -> Option<Rect> {
+        let fwd = self.forward?;
+        let corners = rect_corners(piece.w as f32, piece.h as f32).map(|p| {
+            let (x, y) = fwd.apply(p.x + piece.x as f32, p.y + piece.y as f32).unwrap_or((p.x, p.y));
+            Vec2::new(x, y)
+        });
+        Some(bounds_of(&corners))
+    }
+
+    fn warp_piece(&self, px: &Pixels, off: (i32, i32), inv: Homography) -> (Pixels, (i32, i32)) {
+        let out = self.warp_out(Rect::new(off.0, off.1, px.width(), px.height())).unwrap_or_default();
+        let (ox, oy) = (off.0 as f32, off.1 as f32);
+        let smooth = self.smooth;
+        let px = map_pixels!(px, s => warp_inverse(s, out, smooth, |x, y| inv.apply(x, y).map(|(sx, sy)| (sx - ox, sy - oy))));
+        (px, (out.x, out.y))
+    }
+}
+
+/// Live preview of [`plan_rotate`].
+pub fn live_rotate(doc: &Document, degrees: f32, smooth: bool, scope: Scope, center: Option<Vec2>) -> Option<LiveEffect> {
+    if degrees.rem_euclid(360.0).abs() < 1e-4 {
+        return None;
+    }
+    let c = if effective_scope(doc, scope) == Scope::Image {
+        let r = doc.canvas_rect();
+        Vec2::new(r.w as f32 / 2.0, r.h as f32 / 2.0)
+    } else {
+        center.unwrap_or_else(|| rect_center(scope_pivot(doc, scope)))
+    };
+    let a = -(degrees as f64).to_radians();
+    let (cos, sin) = (a.cos(), a.sin());
+    let (cx, cy) = (c.x as f64, c.y as f64);
+    // p' = c + R(a)(p - c), with Vec2::rotate's convention.
+    let fwd = Homography::affine(cos, -sin, cx - cos * cx + sin * cy, sin, cos, cy - sin * cx - cos * cy);
+    LiveEffect::warp(doc, scope, fwd, smooth)
+}
+
+/// Live preview of [`plan_resize_to`].
+pub fn live_resize_to(doc: &Document, to: Rect, filter: ResizeFilter, scope: Scope) -> Option<LiveEffect> {
+    let from = scope_pivot(doc, scope);
+    if from.is_empty() || to.is_empty() || from == to {
+        return None;
+    }
+    let to = if effective_scope(doc, scope) == Scope::Image { Rect::new(0, 0, to.w, to.h) } else { to };
+    let sx = to.w as f64 / from.w as f64;
+    let sy = to.h as f64 / from.h as f64;
+    let fwd = Homography::affine(sx, 0.0, to.x as f64 - from.x as f64 * sx, 0.0, sy, to.y as f64 - from.y as f64 * sy);
+    LiveEffect::warp(doc, scope, fwd, filter != ResizeFilter::Nearest)
+}
+
+/// Live preview of [`plan_warp`].
+pub fn live_warp(doc: &Document, quad: [Vec2; 4], scope: Scope) -> Option<LiveEffect> {
+    let pivot = scope_pivot(doc, scope);
+    if pivot.is_empty() {
+        return None;
+    }
+    let src = rect_corners(pivot.w as f32, pivot.h as f32).map(|p| p + Vec2::new(pivot.x as f32, pivot.y as f32));
+    LiveEffect::warp(doc, scope, Homography::from_points(src, quad)?, true)
 }

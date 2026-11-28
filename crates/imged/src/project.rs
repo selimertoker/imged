@@ -78,6 +78,10 @@ impl AutoSaver {
         if self.busy || self.last_time.elapsed() < AUTOSAVE_EVERY {
             return;
         }
+        // Not in the middle of a stroke or drag: wait until it is done.
+        if !doc.preview.is_empty() || doc.live().is_some() {
+            return;
+        }
         self.last_time = Instant::now();
         let token = doc.content_token();
         if self.last_token == Some(token) {
@@ -89,11 +93,18 @@ impl AutoSaver {
             return;
         }
         self.last_token = Some(token);
-        let snap = Snapshot::of(doc);
+        // Sharing the layers' pixels is free; the copy and the encoding
+        // happen on a background thread.
+        let mut snap = Snapshot::of(doc);
         let path = Self::file_for(name);
         let tx = self.tx.clone();
         self.busy = true;
         std::thread::spawn(move || {
+            // Own copies first, so edits made meanwhile in the editor don't
+            // have to copy whole layers (copy on write) while this saves.
+            for l in &mut snap.layers {
+                l.pixels = std::sync::Arc::new((*l.pixels).clone());
+            }
             let r = std::fs::create_dir_all(autosave_dir())
                 .map_err(|e| e.to_string())
                 .and_then(|_| psd::save_snapshot(&snap, &path))

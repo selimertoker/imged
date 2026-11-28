@@ -612,6 +612,15 @@ impl RegionSource {
 /// Shows filter `f` as a live preview on the layers it would change.
 pub fn preview_filter(doc: &mut Document, f: &Filter, scope: Scope) {
     let ids = filter_layers(doc, scope);
+    if let Filter::Adjust(adj) = f {
+        // Described, not computed: the renderer applies it (on the GPU).
+        let fx = transform::LiveEffect::adjust(doc, scope, ids, *adj);
+        for id in fx.layers.clone() {
+            doc.preview.remove(&id);
+        }
+        doc.set_live(Some(fx));
+        return;
+    }
     let f = resolve_filter(doc, &ids, f);
     let eff = transform::effective_scope(doc, scope);
     let sel = doc.selection.clone();

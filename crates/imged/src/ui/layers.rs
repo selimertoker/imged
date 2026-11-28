@@ -2,7 +2,6 @@
 //! as a single entry), thumbnails, per-layer history and properties.
 
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, ColorImage, RichText, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2};
 use imged_core::composite::{composite_views, LayerView};
@@ -11,6 +10,7 @@ use imged_core::{Command, Depth, Document, Pixels, Rect};
 
 use super::widgets::{paint_checker_rect, paint_icon, Icon, ACCENT};
 use crate::actions::Action;
+use crate::renderer::Thumbs;
 
 const THUMB: f32 = 34.0;
 /// Name color of groups.
@@ -21,9 +21,11 @@ pub const FILTER_ON: Color32 = Color32::from_rgb(0xF0, 0xA8, 0x48);
 #[derive(Default)]
 pub struct LayersPanel {
     /// Keyed by layer id, or by group id for groups.
+    /// Made here when the renderer doesn't make them (CPU renderer).
     thumbs: HashMap<u64, TextureHandle>,
-    thumbs_rev: Option<u64>,
-    thumbs_time: Option<Instant>,
+    /// `Document::content_token` they were made for: thumbnails follow
+    /// finished operations, not every stroke.
+    thumbs_for: Option<u64>,
     /// Layer being renamed and the edited name.
     renaming: Option<(LayerId, String)>,
     rename_needs_focus: bool,
@@ -104,16 +106,11 @@ fn entries(doc: &Document) -> Vec<Entry> {
 
 impl LayersPanel {
     fn refresh_thumbs(&mut self, ctx: &egui::Context, doc: &Document) {
-        let rev = doc.revision();
-        let due = self.thumbs_time.is_none_or(|t| t.elapsed() > Duration::from_millis(300));
-        if self.thumbs_rev == Some(rev) || !due {
-            if self.thumbs_rev != Some(rev) {
-                ctx.request_repaint_after(Duration::from_millis(300));
-            }
+        let token = doc.content_token();
+        if self.thumbs_for == Some(token) {
             return;
         }
-        self.thumbs_rev = Some(rev);
-        self.thumbs_time = Some(Instant::now());
+        self.thumbs_for = Some(token);
         let mut keep: Vec<u64> = Vec::new();
         let set = |thumbs: &mut HashMap<u64, TextureHandle>, key: u64, img: ColorImage| match thumbs.get_mut(&key) {
             Some(t) => t.set(img, TextureOptions::LINEAR),
@@ -130,13 +127,8 @@ impl LayersPanel {
             match members[0].group.filter(|_| members.len() > 1) {
                 Some(g) => {
                     // Composite of the group, as it looks merged.
-                    let views: Vec<LayerView> = members
-                        .iter()
-                        .map(|l| match doc.preview.get(&l.id) {
-                            Some(p) => LayerView { pixels: &p.pixels, offset: p.offset, opacity: 1.0, filter: None },
-                            None => LayerView { opacity: 1.0, filter: None, ..LayerView::of(l) },
-                        })
-                        .collect();
+                    let views: Vec<LayerView> =
+                        members.iter().map(|l| LayerView { opacity: 1.0, filter: None, ..LayerView::of(l) }).collect();
                     let r = views.iter().fold(Rect::default(), |a, v| a.union(&v.bounds()));
                     let img = Pixels::F32(composite_views(&views, r, None));
                     set(&mut self.thumbs, g, thumbnail(&img));
@@ -144,8 +136,7 @@ impl LayersPanel {
                 }
                 None => {
                     let l = &members[0];
-                    let px = doc.preview.get(&l.id).map(|p| &*p.pixels).unwrap_or(&l.pixels);
-                    set(&mut self.thumbs, l.id, thumbnail(px));
+                    set(&mut self.thumbs, l.id, thumbnail(&l.pixels));
                     keep.push(l.id);
                 }
             }
@@ -153,8 +144,14 @@ impl LayersPanel {
         self.thumbs.retain(|k, _| keep.contains(k));
     }
 
-    pub fn ui(&mut self, ui: &mut Ui, doc: &mut Document, actions: &mut Vec<Action>) {
-        self.refresh_thumbs(ui.ctx(), doc);
+    /// `gpu_thumbs`: thumbnails made by the renderer, if it makes them.
+    pub fn ui(&mut self, ui: &mut Ui, doc: &mut Document, gpu_thumbs: Option<&Thumbs>, actions: &mut Vec<Action>) {
+        if gpu_thumbs.is_none() {
+            self.refresh_thumbs(ui.ctx(), doc);
+        } else if !self.thumbs.is_empty() {
+            self.thumbs.clear();
+            self.thumbs_for = None;
+        }
         let cmd = |actions: &mut Vec<Action>, c: Command| actions.push(Action::Cmd(c));
 
         // Toolbar.
@@ -234,7 +231,7 @@ impl LayersPanel {
         let mut rects = Vec::with_capacity(list.len());
         let scroll = egui::ScrollArea::vertical().id_salt("layers-list").max_height(ui.available_height() - 140.0).show(ui, |ui| {
             for (i, e) in list.iter().enumerate() {
-                let r = self.row(ui, doc, e, &mut set_active, &mut toggle_vis, &mut toggle_tick, &mut toggle_filter);
+                let r = self.row(ui, doc, e, gpu_thumbs, &mut set_active, &mut toggle_vis, &mut toggle_tick, &mut toggle_filter);
                 if r.1 {
                     self.dragging = Some(i);
                 }
@@ -306,6 +303,7 @@ impl LayersPanel {
         ui: &mut Ui,
         doc: &mut Document,
         e: &Entry,
+        gpu_thumbs: Option<&Thumbs>,
         set_active: &mut Option<LayerId>,
         toggle_vis: &mut Option<LayerId>,
         toggle_tick: &mut Option<LayerId>,
@@ -343,11 +341,14 @@ impl LayersPanel {
                 thumb_resp.on_hover_cursor(egui::CursorIcon::Grab);
                 paint_checker_rect(ui.painter(), r, 5.0);
                 let key = e.group.map_or(id, |(g, _)| g);
-                if let Some(t) = self.thumbs.get(&key) {
-                    let s = t.size_vec2();
+                let thumb = match gpu_thumbs {
+                    Some(g) => g.get(&key).map(|(id, s)| (*id, Vec2::new(s[0], s[1]))),
+                    None => self.thumbs.get(&key).map(|t| (t.id(), t.size_vec2())),
+                };
+                if let Some((tid, s)) = thumb {
                     let fit = (THUMB / s.x).min(THUMB / s.y);
                     let tr = egui::Rect::from_center_size(r.center(), s * fit);
-                    ui.painter().image(t.id(), tr, egui::Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(1., 1.)), Color32::WHITE);
+                    ui.painter().image(tid, tr, egui::Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(1., 1.)), Color32::WHITE);
                 }
                 let border = if e.group.is_some() { Stroke::new(1.5, GROUP_BLUE) } else { Stroke::new(1.0, Color32::from_gray(80)) };
                 ui.painter().rect_stroke(r, 0.0, border, egui::StrokeKind::Outside);

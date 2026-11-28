@@ -5,7 +5,9 @@
 //! [`crate::renderer_gpu::GpuRenderer`] keeps the layers in GPU textures and
 //! composites them in a shader (the default when wgpu is available).
 
-use eframe::egui::{self, Color32, ColorImage, Painter, Rect, TextureHandle, TextureOptions};
+use std::collections::HashMap;
+
+use eframe::egui::{self, Color32, ColorImage, Painter, Rect, TextureHandle, TextureId, TextureOptions};
 use imged_core::composite::composite_document;
 use imged_core::{Document, Rect as IRect};
 
@@ -21,7 +23,20 @@ pub trait CanvasRenderer {
     fn name(&self) -> String {
         "CPU".into()
     }
+    /// Layer thumbnails made by the renderer (see [`Thumbs`]); `None`: the
+    /// layers panel makes its own.
+    fn thumbnails(&self) -> Option<&Thumbs> {
+        None
+    }
+    /// GPU memory the renderer uses, when it keeps the layers there.
+    fn gpu_memory(&self) -> Option<u64> {
+        None
+    }
 }
+
+/// Thumbnails by layer id (single layers) or group id (groups): texture
+/// and size in pixels.
+pub type Thumbs = HashMap<u64, (TextureId, [f32; 2])>;
 
 const TILE: u32 = 512;
 
@@ -36,7 +51,6 @@ pub struct CpuTiledRenderer {
     size: (u32, u32),
     display: DisplaySettings,
 }
-
 
 impl CpuTiledRenderer {
     fn options(&self) -> TextureOptions {
@@ -72,6 +86,8 @@ impl CpuTiledRenderer {
 
 impl CanvasRenderer for CpuTiledRenderer {
     fn sync(&mut self, ctx: &egui::Context, doc: &mut Document, display: &DisplaySettings) {
+        // Live transforms and adjustments, as pixels.
+        doc.materialize_live();
         let size = (doc.width, doc.height);
         let full_rebuild = size != self.size || *display != self.display;
         let dirty = doc.take_dirty();
