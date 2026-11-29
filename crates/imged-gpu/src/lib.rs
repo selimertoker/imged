@@ -23,11 +23,13 @@ use imged_core::ops::proxy::Proxy;
 use imged_core::pixels::Changes;
 use imged_core::Pixels;
 
-/// Device features imged uses when the adapter has them: 16-bit textures,
-/// so 16-bit layers stay 16-bit on the GPU. Pass them as `required_features`
-/// when creating the device.
+/// Device features imged uses when the adapter has them: 16-bit textures
+/// (16-bit layers stay 16-bit on the GPU) and filtering of 32-bit float
+/// textures (hardware bilinear sampling of float layers and their proxies,
+/// see [`Store::filterable`]). Pass them as `required_features` when
+/// creating the device.
 pub fn wanted_features(adapter: &wgpu::Adapter) -> wgpu::Features {
-    adapter.features() & wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
+    adapter.features() & (wgpu::Features::TEXTURE_FORMAT_16BIT_NORM | wgpu::Features::FLOAT32_FILTERABLE)
 }
 
 pub use store::{key_of, GpuProxy, LayerTex, Store};
@@ -105,8 +107,8 @@ impl Gpu {
         self.store().proxy(px, pending, max_side)
     }
 
-    /// Brings a proxy to the CPU, in the layer's depth (8-bit, 16-bit, or
-    /// float from half floats), straight alpha. Waits for the GPU.
+    /// Brings a proxy to the CPU in the layer's depth (8-bit, 16-bit or
+    /// 32-bit float), straight alpha, without conversion. Waits for the GPU.
     pub fn read_proxy(&self, p: &GpuProxy) -> Option<Proxy> {
         self.store().read_proxy(p)
     }
@@ -194,11 +196,11 @@ mod tests {
                 assert_eq!(got.factor, want.factor);
                 assert_eq!(p.format, gpu.store().proxy_format(px.depth()));
                 let d = max_diff(&got, &want);
-                // One 8-bit level; 16-bit rounding; half floats.
+                // One 8-bit level; 16-bit rounding; float rounding.
                 let tol = match px.depth() {
                     imged_core::Depth::U8 => 1.01 / 255.0,
                     imged_core::Depth::U16 => 2.0 / 65535.0,
-                    imged_core::Depth::F32 => 2e-3,
+                    imged_core::Depth::F32 => 1e-5,
                 };
                 assert!(d <= tol, "{:?} {}x{} at {max_side}: differs by {d}", px.depth(), px.width(), px.height());
             }
@@ -243,6 +245,99 @@ mod tests {
             let got = store.read_proxy(&p).unwrap();
             let d = max_diff(&got, &proxy_cpu(&px, 20));
             assert!(d <= 1e-3, "{:?}: differs by {d}", px.depth());
+        }
+    }
+
+    /// Textures of filterable formats come with a bind group for the
+    /// hardware's bilinear sampling, and it blends.
+    #[test]
+    fn hardware_sampling() {
+        let Some(gpu) = Gpu::headless() else { return };
+        let f32ok = gpu.device.features().contains(wgpu::Features::FLOAT32_FILTERABLE);
+        eprintln!("32-bit float filtering: {f32ok}");
+        // A black and a white pixel; sampling halfway between them gives gray.
+        let layers = [
+            Pixels::U8(Buffer { width: 2, height: 1, data: vec![0, 0, 0, 255, 255, 255, 255, 255] }),
+            Pixels::U16(Buffer { width: 2, height: 1, data: vec![0, 0, 0, 65535, 65535, 65535, 65535, 65535] }),
+            Pixels::F32(Buffer { width: 2, height: 1, data: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0] }),
+        ];
+        let shader = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(
+                "@group(0) @binding(0) var t: texture_2d<f32>;
+                 @group(0) @binding(1) var s: sampler;
+                 @group(1) @binding(0) var<storage, read_write> out: vec4<f32>;
+                 @compute @workgroup_size(1) fn main() { out = textureSampleLevel(t, s, vec2<f32>(0.5, 0.5), 0.0); }"
+                    .into(),
+            ),
+        });
+        let out_layout = gpu.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None },
+                count: None,
+            }],
+        });
+        let store = gpu.store();
+        let pl = gpu.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(store.sampled_layout()), Some(&out_layout)],
+            immediate_size: 0,
+        });
+        let pipe = gpu.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: None,
+            layout: Some(&pl),
+            module: &shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        drop(store);
+        for px in layers {
+            let px = Arc::new(px);
+            let mut store = gpu.store();
+            assert!(store.upload(&px, None));
+            let filterable = store.filterable(px.depth());
+            assert_eq!(filterable, px.depth() != imged_core::Depth::F32 || f32ok);
+            let t = store.get(key_of(&px)).unwrap();
+            assert_eq!(t.sampled.is_some(), filterable);
+            let Some(sampled) = t.sampled.clone() else { continue };
+            // A proxy of a filterable layer can be sampled too.
+            assert!(store.proxy(&px, None, 1).unwrap().sampled.is_some());
+            drop(store);
+            let out = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 16,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let read = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 16,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let out_bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &out_layout,
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: out.as_entire_binding() }],
+            });
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            {
+                let mut c = enc.begin_compute_pass(&Default::default());
+                c.set_pipeline(&pipe);
+                c.set_bind_group(0, &sampled, &[]);
+                c.set_bind_group(1, &out_bind, &[]);
+                c.dispatch_workgroups(1, 1, 1);
+            }
+            enc.copy_buffer_to_buffer(&out, 0, &read, 0, 16);
+            gpu.queue.submit([enc.finish()]);
+            read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+            gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+            let v: Vec<f32> = bytemuck::pod_collect_to_vec(&read.slice(..).get_mapped_range().unwrap());
+            assert!((v[0] - 0.5).abs() < 0.01 && (v[3] - 1.0).abs() < 0.01, "{:?}: sampled {v:?}", px.depth());
         }
     }
 

@@ -375,25 +375,35 @@ window can use it too.
   `imged_gpu::wanted_features(&adapter)` (the GUI and `headless()` do).
   Without it, 16-bit layers use 32-bit floats, which hold every 16-bit
   value exactly.
+* **Hardware filtering.** Every layer texture and proxy has a bind group for
+  exact pixels (`bind`, read with `textureLoad`) and, where its format can
+  be filtered on this GPU, one with a linear, clamp-to-edge sampler
+  (`sampled`, read with `textureSample` for the hardware's bilinear
+  blending; layout `store.sampled_layout()`). 8 and 16-bit textures can
+  always be filtered; 32-bit float ones need wgpu's `FLOAT32_FILTERABLE`
+  feature, which `wanted_features` also requests (most desktop GPUs with
+  Vulkan have it). `store.filterable(depth)` says whether a depth can be
+  sampled this way; work that needs it can use the CPU otherwise.
 * **Proxies**: a layer halved level by level (2×2 averages in premultiplied
   alpha and full float precision, like mipmap levels, by compute shaders)
   until its longer side is at most the size asked for, then stored with
   straight alpha and kept until the layer changes. Proxies of 8-bit layers
   are 8-bit (`Rgba8Unorm`), of 16-bit layers 16-bit (`Rgba16Unorm`), and of
-  float layers half floats (`Rgba16Float`). Each proxy pixel covers exactly
+  float layers 32-bit floats (`Rgba32Float`). Each proxy pixel covers exactly
   `factor`×`factor` layer pixels, so positions map back exactly. Devices
   without compute shaders get the same proxies computed on the CPU and
   uploaded.
   * On the GPU: `gpu.proxy(&layer.pixels, layer.changes(), 2048)` returns a
-    `GpuProxy` (texture, view, size, format, factor) for further GPU work.
+    `GpuProxy` (texture, view, `bind`, `sampled`, size, format, factor) for
+    further GPU work.
   * On the CPU: `gpu.read_proxy(&p)` brings it back in the layer's depth
-    (`U8`, `U16`, or `F32` from the half floats), straight alpha (an
+    (`U8`, `U16` or `F32`) without conversion, straight alpha (an
     `imged_core::ops::proxy::Proxy`).
   * Through imged-core, without knowing about the GPU: `layer.proxy(2048)`
     (or `ops::proxy::proxy`) uses the GPU when one is registered and the
     same halving on the CPU (`proxy_cpu`) otherwise. Tests check both give
     the same pixels at every depth (within one level of 8/16-bit rounding,
-    and half-float rounding for float layers).
+    and float rounding for float layers).
   * `layer.changes()` passes edits the renderer hasn't uploaded yet without
     taking them from it; uploading them twice is harmless. For work on
     another thread, take the pixels and `changes()` together on the UI

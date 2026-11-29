@@ -13,8 +13,7 @@
 //! [`proxy`] asks the accelerator first (the GPU keeps the layer there and
 //! halves it in a shader) and falls back to [`proxy_cpu`], which computes
 //! the same thing. Results may differ by one 8-bit or 16-bit level of
-//! rounding; the GPU keeps proxies of float layers as half floats, which
-//! differ by about 1/1000.
+//! rounding (float layers: by float rounding).
 
 use std::sync::Arc;
 

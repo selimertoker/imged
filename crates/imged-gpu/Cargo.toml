@@ -11,7 +11,5 @@ imged-core = { path = "../imged-core", default-features = false }
 wgpu = "30"
 # Casting pixel data and shader parameters to bytes.
 bytemuck = { version = "1", features = ["derive"] }
-# Reading back half-float proxies.
-half = { version = "2", features = ["bytemuck"] }
 # Waiting for a device without a window (headless / CLI).
 pollster = "0.4"

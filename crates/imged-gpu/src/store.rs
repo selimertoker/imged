@@ -7,9 +7,14 @@
 //! on write) reuses or duplicates the old texture on the GPU.
 //!
 //! Textures have the layer's own depth: 8-bit layers are `Rgba8Unorm`,
-//! 16-bit layers `Rgba16Unorm` and float layers `Rgba32Float`. Proxies
-//! (small copies, straight alpha) are `Rgba8Unorm`, `Rgba16Unorm` and
-//! `Rgba16Float` (half floats) respectively.
+//! 16-bit layers `Rgba16Unorm` and float layers `Rgba32Float`, and so do
+//! proxies (small copies, straight alpha).
+//!
+//! Every texture has a bind group for `textureLoad` (exact pixels) and,
+//! where the format can be filtered, one with a linear sampler for
+//! `textureSample` (the hardware's bilinear blending). 8 and 16-bit formats
+//! can always be filtered; `Rgba32Float` only with wgpu's
+//! `FLOAT32_FILTERABLE` feature ([`Store::filterable`]).
 //!
 //! Proxies are computed by compute shaders, with full-precision float
 //! levels. Devices without compute shaders get proxies made on the CPU
@@ -53,8 +58,12 @@ fn bytes_per_pixel(f: wgpu::TextureFormat) -> u64 {
 pub struct LayerTex {
     pixels: Weak<Pixels>,
     pub texture: wgpu::Texture,
-    /// The texture bound with [`Store::layout`].
+    /// The texture bound with [`Store::layout`] (`textureLoad`).
     pub bind: wgpu::BindGroup,
+    /// The texture and a linear sampler, bound with
+    /// [`Store::sampled_layout`] (`textureSample`); `None` when the format
+    /// can't be filtered on this device.
+    pub sampled: Option<wgpu::BindGroup>,
     pub size: (u32, u32),
     pub format: wgpu::TextureFormat,
     /// The layer's depth.
@@ -76,6 +85,11 @@ impl LayerTex {
 pub struct GpuProxy {
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
+    /// Bound with [`Store::layout`] (`textureLoad`).
+    pub bind: wgpu::BindGroup,
+    /// Bound with a linear sampler ([`Store::sampled_layout`]), when the
+    /// format can be filtered on this device.
+    pub sampled: Option<wgpu::BindGroup>,
     pub size: (u32, u32),
     pub format: wgpu::TextureFormat,
     /// The layer's depth (the depth it comes back to the CPU in).
@@ -95,6 +109,10 @@ pub struct Store {
     device: wgpu::Device,
     queue: wgpu::Queue,
     layout: wgpu::BindGroupLayout,
+    sampled_layout: wgpu::BindGroupLayout,
+    linear: wgpu::Sampler,
+    /// `Rgba32Float` textures can be filtered.
+    float32_filterable: bool,
     /// `None` without compute shaders (proxies are made on the CPU).
     proxy: Option<ProxyPipes>,
     /// `Rgba16Unorm` textures are available.
@@ -124,8 +142,40 @@ impl Store {
                 count: None,
             }],
         });
+        let sampled_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("imged sampled texture"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let linear = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("imged linear"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
         let proxy = compute.then(|| ProxyPipes::new(device, queue, norm16 && storage16));
         Store {
+            sampled_layout,
+            linear,
+            float32_filterable: device.features().contains(wgpu::Features::FLOAT32_FILTERABLE),
             proxy,
             norm16,
             max_dim: device.limits().max_texture_dimension_2d,
@@ -141,6 +191,56 @@ impl Store {
     /// read with `textureLoad` (fragment and compute shaders).
     pub fn layout(&self) -> &wgpu::BindGroupLayout {
         &self.layout
+    }
+
+    /// The bind group layout of the `sampled` bind groups: the texture at
+    /// binding 0 (filterable float) and a linear, clamp-to-edge sampler at
+    /// binding 1.
+    pub fn sampled_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.sampled_layout
+    }
+
+    /// Whether layer textures and proxies of a depth can be read with the
+    /// hardware's bilinear filtering (`textureSample`). 8 and 16-bit: always;
+    /// float: when the device has `FLOAT32_FILTERABLE`. Work that needs it
+    /// can fall back to the CPU otherwise.
+    pub fn filterable(&self, d: Depth) -> bool {
+        self.format_filterable(self.layer_format(d)) && self.format_filterable(self.proxy_format(d))
+    }
+
+    fn format_filterable(&self, f: wgpu::TextureFormat) -> bool {
+        f != wgpu::TextureFormat::Rgba32Float || self.float32_filterable
+    }
+
+    /// The `sampled` bind group of a texture, if its format can be filtered.
+    fn sampled_bind(&self, view: &wgpu::TextureView, format: wgpu::TextureFormat) -> Option<wgpu::BindGroup> {
+        self.format_filterable(format).then(|| {
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &self.sampled_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.linear) },
+                ],
+            })
+        })
+    }
+
+    /// A proxy of a texture written in `format`.
+    fn finish_proxy(&self, texture: wgpu::Texture, depth: Depth, factor: u32, max_side: u32) -> GpuProxy {
+        let view = texture.create_view(&Default::default());
+        let format = texture.format();
+        GpuProxy {
+            bind: self.bind(&view),
+            sampled: self.sampled_bind(&view, format),
+            size: (texture.width(), texture.height()),
+            texture,
+            view,
+            format,
+            depth,
+            factor,
+            max_side,
+        }
     }
 
     /// The texture format of full-size layers of a depth.
@@ -159,8 +259,7 @@ impl Store {
             Depth::U16 if self.norm16 && self.proxy.as_ref().is_none_or(|p| p.finals.contains_key(&wgpu::TextureFormat::Rgba16Unorm)) => {
                 wgpu::TextureFormat::Rgba16Unorm
             }
-            Depth::U16 => wgpu::TextureFormat::Rgba32Float,
-            Depth::F32 => wgpu::TextureFormat::Rgba16Float,
+            _ => wgpu::TextureFormat::Rgba32Float,
         }
     }
 
@@ -271,11 +370,14 @@ impl Store {
     }
 
     fn insert(&mut self, px: &Arc<Pixels>, texture: wgpu::Texture) {
-        let bind = self.bind(&texture.create_view(&Default::default()));
+        let view = texture.create_view(&Default::default());
+        let bind = self.bind(&view);
+        let sampled = self.sampled_bind(&view, texture.format());
         let t = LayerTex {
             pixels: Arc::downgrade(px),
             texture,
             bind,
+            sampled,
             size: (px.width(), px.height()),
             format: self.layer_format(px.depth()),
             depth: px.depth(),
@@ -390,8 +492,7 @@ impl Store {
         let texture = self.texture("imged proxy", size, format, true);
         self.run(&mut enc, &pipes.finals[&format], &pipes.params[1], &level, &texture);
         self.queue.submit([enc.finish()]);
-        let view = texture.create_view(&Default::default());
-        GpuProxy { texture, view, size, format, depth, factor, max_side }
+        self.finish_proxy(texture, depth, factor, max_side)
     }
 
     /// One compute pass of a proxy pipeline over `dst`.
@@ -428,7 +529,7 @@ impl Store {
             (Pixels::U8(b), _) => b.data.clone(),
             (Pixels::U16(b), wgpu::TextureFormat::Rgba16Unorm) => bytemuck::cast_slice(&b.data).to_vec(),
             (Pixels::U16(b), _) => bytemuck::cast_slice(&b.data.iter().map(|v| *v as f32 / 65535.0).collect::<Vec<f32>>()).to_vec(),
-            (Pixels::F32(b), _) => bytemuck::cast_slice(&b.data.iter().map(|v| half::f16::from_f32(*v)).collect::<Vec<_>>()).to_vec(),
+            (Pixels::F32(b), _) => bytemuck::cast_slice(&b.data).to_vec(),
         };
         let texture = self.texture("imged proxy", size, format, false);
         self.queue.write_texture(
@@ -437,8 +538,7 @@ impl Store {
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size.0 * bytes_per_pixel(format) as u32), rows_per_image: None },
             wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         );
-        let view = texture.create_view(&Default::default());
-        GpuProxy { texture, view, size, format, depth, factor: p.factor, max_side: max_side.max(1) }
+        self.finish_proxy(texture, depth, p.factor, max_side.max(1))
     }
 
     /// Reads a texture back to the CPU (waits for the GPU).
@@ -486,10 +586,7 @@ impl Store {
                 let f: Vec<f32> = bytemuck::pod_collect_to_vec(&bytes);
                 Pixels::U16(Buffer { width, height, data: f.iter().map(|v| (v.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16).collect() })
             }
-            (Depth::F32, _) => {
-                let h: Vec<half::f16> = bytemuck::pod_collect_to_vec(&bytes);
-                Pixels::F32(Buffer { width, height, data: h.iter().map(|v| v.to_f32()).collect() })
-            }
+            (Depth::F32, _) => Pixels::F32(Buffer { width, height, data: bytemuck::pod_collect_to_vec(&bytes) }),
         };
         Some(imged_core::ops::proxy::Proxy { pixels, factor: p.factor })
     }
@@ -525,7 +622,6 @@ impl ProxyPipes {
             let (name, clamp) = match format {
                 wgpu::TextureFormat::Rgba8Unorm => ("rgba8unorm", true),
                 wgpu::TextureFormat::Rgba16Unorm => ("rgba16unorm", true),
-                wgpu::TextureFormat::Rgba16Float => ("rgba16float", false),
                 _ => ("rgba32float", false),
             };
             let clamp = if clamp { "clamp(o, vec4<f32>(0.0), vec4<f32>(1.0))" } else { "o" };
@@ -571,7 +667,7 @@ impl ProxyPipes {
             });
             (pipe, io)
         };
-        let mut formats = vec![wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureFormat::Rgba16Float, wgpu::TextureFormat::Rgba32Float];
+        let mut formats = vec![wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureFormat::Rgba32Float];
         if norm16 {
             formats.push(wgpu::TextureFormat::Rgba16Unorm);
         }
