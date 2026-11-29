@@ -7,13 +7,14 @@
 //! `factor`×`factor` layer pixels (fewer at the right and bottom edges when
 //! a side isn't a multiple of `factor`), so positions map back exactly.
 //!
-//! The averaging is done in floats; the proxy is then stored with straight
-//! alpha in 8 bits for 8-bit layers, 16 bits for 16-bit layers and half
-//! floats for float layers ([`ProxyPixels`]).
+//! The averaging is done in floats; the proxy then has the layer's depth
+//! (8-bit, 16-bit or float), straight alpha.
 //!
 //! [`proxy`] asks the accelerator first (the GPU keeps the layer there and
 //! halves it in a shader) and falls back to [`proxy_cpu`], which computes
-//! the same thing. Results may differ by one level of rounding.
+//! the same thing. Results may differ by one 8-bit or 16-bit level of
+//! rounding; the GPU keeps proxies of float layers as half floats, which
+//! differ by about 1/1000.
 
 use std::sync::Arc;
 
@@ -22,62 +23,11 @@ use rayon::prelude::*;
 use crate::pixels::{Changes, Pixels};
 use crate::{dispatch, Buffer};
 
-/// A proxy's pixels: interleaved RGBA, straight alpha.
-#[derive(Clone, Debug, PartialEq)]
-pub enum ProxyPixels {
-    /// Of an 8-bit layer.
-    U8(Buffer<u8>),
-    /// Of a 16-bit layer.
-    U16(Buffer<u16>),
-    /// Of a float layer: half floats (HDR values kept, to about 1/1000).
-    F16 { width: u32, height: u32, data: Vec<half::f16> },
-}
-
-impl ProxyPixels {
-    pub fn width(&self) -> u32 {
-        match self {
-            ProxyPixels::U8(b) => b.width,
-            ProxyPixels::U16(b) => b.width,
-            ProxyPixels::F16 { width, .. } => *width,
-        }
-    }
-
-    pub fn height(&self) -> u32 {
-        match self {
-            ProxyPixels::U8(b) => b.height,
-            ProxyPixels::U16(b) => b.height,
-            ProxyPixels::F16 { height, .. } => *height,
-        }
-    }
-
-    /// The pixel at `(x, y)` as floats (0–1 for 8/16-bit).
-    pub fn get(&self, x: u32, y: u32) -> [f32; 4] {
-        match self {
-            ProxyPixels::U8(b) => b.get(x, y),
-            ProxyPixels::U16(b) => b.get(x, y),
-            ProxyPixels::F16 { width, data, .. } => {
-                let i = ((y * width + x) * 4) as usize;
-                [data[i].to_f32(), data[i + 1].to_f32(), data[i + 2].to_f32(), data[i + 3].to_f32()]
-            }
-        }
-    }
-
-    /// As layer pixels (half floats become `F32`), e.g. to show or save it.
-    pub fn to_pixels(&self) -> Pixels {
-        match self {
-            ProxyPixels::U8(b) => Pixels::U8(b.clone()),
-            ProxyPixels::U16(b) => Pixels::U16(b.clone()),
-            ProxyPixels::F16 { width, height, data } => {
-                Pixels::F32(Buffer { width: *width, height: *height, data: data.iter().map(|v| v.to_f32()).collect() })
-            }
-        }
-    }
-}
-
 /// A layer at reduced size.
 #[derive(Clone, Debug)]
 pub struct Proxy {
-    pub pixels: ProxyPixels,
+    /// The pixels, in the layer's depth, straight alpha.
+    pub pixels: Pixels,
     /// How many layer pixels one proxy pixel covers along each axis (a
     /// power of two; 1 when the layer is already small enough).
     pub factor: u32,
@@ -134,14 +84,9 @@ pub fn proxy_cpu(px: &Pixels, max_side: u32) -> Proxy {
     Proxy { pixels, factor }
 }
 
-/// The last level, straight alpha, stored for a layer like `like`.
-fn finish<T: crate::Channel>(_like: &Buffer<T>, w: u32, h: u32, level: &[[f32; 4]]) -> ProxyPixels {
-    let px = |x, y| unpremultiply(level[(y * w + x) as usize]);
-    match T::DEPTH {
-        crate::Depth::U8 => ProxyPixels::U8(Buffer::from_fn(w, h, px)),
-        crate::Depth::U16 => ProxyPixels::U16(Buffer::from_fn(w, h, px)),
-        crate::Depth::F32 => ProxyPixels::F16 { width: w, height: h, data: level.iter().flat_map(|p| unpremultiply(*p)).map(half::f16::from_f32).collect() },
-    }
+/// The last level, straight alpha, in the depth of `like`.
+fn finish<T: crate::Channel>(_like: &Buffer<T>, w: u32, h: u32, level: &[[f32; 4]]) -> Pixels {
+    Pixels::from_buffer(Buffer::<T>::from_fn(w, h, |x, y| unpremultiply(level[(y * w + x) as usize])))
 }
 
 fn premultiply(p: [f32; 4]) -> [f32; 4] {
@@ -216,13 +161,12 @@ mod tests {
         });
         let p = proxy_cpu(&Pixels::U8(b.clone()), 2);
         assert_eq!(p.factor, 2);
-        let ProxyPixels::U8(out) = &p.pixels else { panic!("8-bit proxy of an 8-bit layer") };
+        let Pixels::U8(out) = &p.pixels else { panic!("8-bit proxy of an 8-bit layer") };
         assert_eq!((out.width, out.height), (2, 1));
         // Red half covered (the transparent pixel adds no color), then the
         // edge pixel alone.
         assert_eq!(&out.data, &[255, 0, 0, 128, 0, 0, 255, 255]);
         let p = proxy_cpu(&Pixels::F32(b.convert::<f32>()), 2);
-        assert!(matches!(p.pixels, ProxyPixels::F16 { .. }), "half-float proxy of a float layer");
         assert_eq!(p.pixels.get(0, 0), [1.0, 0.0, 0.0, 0.5]);
     }
 }

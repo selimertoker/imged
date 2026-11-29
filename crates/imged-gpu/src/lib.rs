@@ -105,8 +105,8 @@ impl Gpu {
         self.store().proxy(px, pending, max_side)
     }
 
-    /// Brings a proxy to the CPU as it is (straight alpha): 8-bit, 16-bit,
-    /// or half floats for float layers. Waits for the GPU.
+    /// Brings a proxy to the CPU, in the layer's depth (8-bit, 16-bit, or
+    /// float from half floats), straight alpha. Waits for the GPU.
     pub fn read_proxy(&self, p: &GpuProxy) -> Option<Proxy> {
         self.store().read_proxy(p)
     }
@@ -161,7 +161,7 @@ mod tests {
     }
 
     fn max_diff(a: &Proxy, b: &Proxy) -> f32 {
-        assert_eq!(std::mem::discriminant(&a.pixels), std::mem::discriminant(&b.pixels), "same proxy type");
+        assert_eq!(a.pixels.depth(), b.pixels.depth(), "proxies keep the layer's depth");
         assert_eq!((a.pixels.width(), a.pixels.height()), (b.pixels.width(), b.pixels.height()));
         let mut worst = 0.0f32;
         for y in 0..a.pixels.height() {
