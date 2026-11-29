@@ -13,3 +13,12 @@ wgpu = "30"
 bytemuck = { version = "1", features = ["derive"] }
 # Waiting for a device without a window (headless / CLI).
 pollster = "0.4"
+
+[features]
+# Photo stitching (system OpenCV, see imged-core's `stitch` feature); only
+# needed for the stitch example.
+stitch = ["imged-core/stitch"]
+
+[[example]]
+name = "stitch"
+required-features = ["stitch"]

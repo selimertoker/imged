@@ -1,16 +1,18 @@
-//! Stitches two photos from the command line (the same code as the Stitch tool).
+//! Stitches two photos from the command line (the same code as the Stitch
+//! tool), on the GPU when wgpu finds one (`--cpu` to compare).
 //!
 //! ```sh
-//! cargo run --release -p imged-core --features stitch --example stitch -- \
-//!     fixed.jpg moving.jpg FX FY MX MY out.png [--prefer-upper] [--projection]
+//! cargo run --release -p imged-gpu --features stitch --example stitch -- \
+//!     fixed.jpg moving.jpg FX FY MX MY out.png [--prefer-upper] [--projection] [--cpu]
 //! ```
 //! (FX, FY) and (MX, MY) are the same letter on each photo, in pixels.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 use imged_core::composite::flatten;
-use imged_core::ops::stitch::{self, MergeOptions, StitchMode};
+use imged_core::ops::stitch::{self, source, MergeOptions, StitchMode};
 use imged_core::{io, Depth, Document};
 
 fn main() -> Result<(), String> {
@@ -18,19 +20,28 @@ fn main() -> Result<(), String> {
     let flags: Vec<&String> = args.iter().filter(|a| a.starts_with("--")).collect();
     let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
     if pos.len() != 7 {
-        return Err("usage: stitch fixed moving FX FY MX MY out.png [--prefer-upper] [--projection]".into());
+        return Err("usage: stitch fixed moving FX FY MX MY out.png [--prefer-upper] [--projection] [--cpu]".into());
+    }
+    if !flags.iter().any(|f| *f == "--cpu") {
+        match imged_gpu::Gpu::headless() {
+            Some(g) => {
+                println!("GPU: {}", g.adapter());
+                g.register();
+            }
+            None => println!("no GPU found: running on the CPU"),
+        }
     }
     let num = |s: &str| s.parse::<f32>().map_err(|e| e.to_string());
     let t = Instant::now();
-    let fixed = io::load(Path::new(pos[0]))?.pixels;
-    let moving = io::load(Path::new(pos[1]))?.pixels;
+    let fixed = Arc::new(io::load(Path::new(pos[0]))?.pixels);
+    let moving = Arc::new(io::load(Path::new(pos[1]))?.pixels);
     println!("loaded {}x{} and {}x{} in {:.1}s", fixed.width(), fixed.height(), moving.width(), moving.height(), t.elapsed().as_secs_f32());
     let mode = if flags.iter().any(|f| *f == "--projection") { StitchMode::Projection } else { StitchMode::Board };
     let progress = |f: f32, s: &str| {
         println!("  [{:3.0}%] {s} ({:.1}s)", f * 100.0, t.elapsed().as_secs_f32());
         true
     };
-    let al = stitch::align(&fixed, &moving, [num(pos[2])?, num(pos[3])?], [num(pos[4])?, num(pos[5])?], mode, &progress)?;
+    let al = stitch::align(source(&fixed), source(&moving), [num(pos[2])?, num(pos[3])?], [num(pos[4])?, num(pos[5])?], mode, &progress)?;
     println!(
         "aligned: angle {:.1}°, scale {:.3}, seed match {:.0}%, {} matches, median error {:.2} px, field up to {:.1} px",
         al.angle,
@@ -41,7 +52,7 @@ fn main() -> Result<(), String> {
         al.field.max_abs()
     );
     let opt = MergeOptions { prefer_upper: flags.iter().any(|f| *f == "--prefer-upper"), fixed_on_top: true, want_warped: false };
-    let out = stitch::merge(&fixed, &moving, &al, opt, &progress)?;
+    let out = stitch::merge(source(&fixed), source(&moving), &al, opt, &progress)?;
     println!("merged {}x{}, {} conflicting regions, {:.1}s", out.merged_rect.w, out.merged_rect.h, out.conflicts, t.elapsed().as_secs_f32());
     let depth = out.merged.depth().min(Depth::U16);
     let doc = Document::from_pixels(out.merged, "stitched");

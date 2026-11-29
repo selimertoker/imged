@@ -225,9 +225,16 @@ stitch more than two.
   photos as hidden layers** (default) the photos stay, hidden, with the
   second one warped into place for touch-ups; otherwise they are removed. The
   canvas is fitted to the visible layers. It is one undo step.
-* The same code runs from the command line:
-  `cargo run --release -p imged-core --features stitch --example stitch --
-  fixed.heic moving.heic FX FY MX MY out.png [--prefer-upper] [--projection]`.
+* With a GPU, the warping and the final render run there (a compute shader
+  reading the layers' textures), and matching and the lighting estimate
+  use the layers' proxies, so no full-size copy is scaled down on the CPU.
+  The photos are compared at half size and feathered at quarter size.
+  Everything falls back to the CPU without a GPU (or with **View → GPU
+  filters** off).
+* The same code runs from the command line, on the GPU if there is one
+  (`--cpu` to compare): `cargo run --release -p imged-gpu --features stitch
+  --example stitch -- fixed.png moving.png FX FY MX MY out.png
+  [--prefer-upper] [--projection] [--cpu]`.
 
 **ImageMagick.** **Layer → Edit with ImageMagick…** (or **Image → …** for
 the whole image) saves the active layer and the ticked ones (or the

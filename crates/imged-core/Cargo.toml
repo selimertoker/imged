@@ -32,7 +32,3 @@ jxl = ["dep:jxl-oxide", "dep:zune-jpegxl", "dep:zune-core"]
 avif-decode = ["image/avif-native"]
 # The Stitch tool's automatic alignment (system OpenCV).
 stitch = ["dep:opencv"]
-
-[[example]]
-name = "stitch"
-required-features = ["stitch"]

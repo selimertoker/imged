@@ -7,7 +7,9 @@
 //! Accelerated today: convolution and resizing, the operations doing enough
 //! work per pixel to be worth sending the pixels to the GPU and back, and
 //! proxies (small copies of layers, see [`crate::ops::proxy`]), which the
-//! GPU makes from the layers it already holds.
+//! GPU makes from the layers it already holds, and photo stitching's warp
+//! (see [`StitchWarp`]), which samples a layer per output pixel through a
+//! homography and two correction fields.
 //! Per-pixel color filters, flips and warps are cheaper on the CPU (rayon)
 //! than the round trip.
 
@@ -57,6 +59,50 @@ pub trait Accelerator: Send + Sync {
         let _ = (px, pending, max_side);
         None
     }
+    /// Photo stitching's warp (see [`StitchWarp`]); `None` to leave it to the CPU.
+    fn stitch_warp(&self, job: &StitchWarp) -> Option<Pixels> {
+        let _ = job;
+        None
+    }
+}
+
+/// A layer handed to an accelerator: its pixels and what changed in them in
+/// place since they were last uploaded ([`crate::Layer::changes`]).
+#[derive(Clone, Copy)]
+pub struct Source<'a> {
+    pub pixels: &'a Arc<Pixels>,
+    pub pending: Option<Changes>,
+}
+
+/// A smooth displacement on a grid: node (i, j) at `origin + (i, j)·cell`,
+/// sampled bilinearly, clamped to the edge nodes (see `ops::stitch::Field`).
+#[derive(Clone, Copy)]
+pub struct GridField<'a> {
+    pub origin: [f32; 2],
+    pub cell: f32,
+    pub w: u32,
+    pub h: u32,
+    pub d: &'a [[f32; 2]],
+}
+
+/// Renders `rect` (fixed-layer coordinates, pixel centers at integers) of
+/// the moving layer warped onto the fixed one, as photo stitching does:
+/// for a fixed-layer point p, `p += flow(p)`, `m = hinv(p − field(p))`, and
+/// the moving layer is sampled bilinearly (premultiplied) at m, transparent
+/// when m is behind the horizon (w ≤ 1e-9) or outside `quad_moving`. With
+/// `fixed`, its pixel (transparent outside `quad_fixed`) is drawn over that
+/// ("over", straight alpha). The result is straight alpha in `depth`.
+/// See `ops::stitch::render_cpu` for the reference.
+pub struct StitchWarp<'a> {
+    pub moving: Source<'a>,
+    pub fixed: Option<Source<'a>>,
+    pub hinv: [f64; 9],
+    pub field: GridField<'a>,
+    pub flow: Option<GridField<'a>>,
+    pub quad_moving: Option<[[f32; 2]; 4]>,
+    pub quad_fixed: Option<[[f32; 2]; 4]>,
+    pub rect: crate::geom::Rect,
+    pub depth: crate::pixel::Depth,
 }
 
 static ACCEL: OnceLock<Box<dyn Accelerator>> = OnceLock::new();

@@ -28,7 +28,8 @@ use crate::buffer::Buffer;
 use crate::document::Document;
 use crate::geom::Rect;
 use crate::layer::{Layer, LayerId};
-use crate::pixel::{Channel, Px};
+use crate::accel::{GridField, StitchWarp};
+use crate::pixel::{Channel, Depth, Px};
 use crate::pixels::Pixels;
 
 #[cfg(feature = "stitch")]
@@ -62,6 +63,7 @@ impl StitchMode {
 /// Whether this build can stitch (it needs OpenCV).
 pub const AVAILABLE: bool = cfg!(feature = "stitch");
 
+pub use crate::accel::Source;
 pub use crate::ops::transform::Homography;
 
 /// A smooth 2D displacement field sampled on a regular grid. Node (i, j)
@@ -170,8 +172,8 @@ pub const CANCELLED: &str = "Cancelled";
 /// Aligns `moving` onto `fixed` from one pair of clicked points (layer-local,
 /// pixel-center coordinates).
 pub fn align(
-    fixed: &Pixels,
-    moving: &Pixels,
+    fixed: Source,
+    moving: Source,
     seed_fixed: [f32; 2],
     seed_moving: [f32; 2],
     mode: StitchMode,
@@ -189,7 +191,7 @@ pub fn align(
 }
 
 /// Warps `moving` onto `fixed` with `al` and composites the two.
-pub fn merge(fixed: &Pixels, moving: &Pixels, al: &Alignment, opt: MergeOptions, progress: Progress) -> Result<StitchOutput, String> {
+pub fn merge(fixed: Source, moving: Source, al: &Alignment, opt: MergeOptions, progress: Progress) -> Result<StitchOutput, String> {
     #[cfg(feature = "stitch")]
     {
         cv::merge(fixed, moving, al, opt, progress)
@@ -201,6 +203,11 @@ pub fn merge(fixed: &Pixels, moving: &Pixels, al: &Alignment, opt: MergeOptions,
     }
 }
 
+/// A layer's pixels as a [`Source`] with nothing pending.
+pub fn source(px: &Arc<Pixels>) -> Source<'_> {
+    Source { pixels: px, pending: None }
+}
+
 #[cfg(not(feature = "stitch"))]
 const UNAVAILABLE: &str = "Stitching needs OpenCV: rebuild imged with `--features stitch`";
 
@@ -209,7 +216,7 @@ const UNAVAILABLE: &str = "Stitching needs OpenCV: rebuild imged with `--feature
 /// Fixed-layer point → moving-layer point, with the residual field and the
 /// dense overlap correction.
 #[derive(Clone, Debug)]
-pub(crate) struct Mapping {
+pub struct Mapping {
     pub hinv: Homography,
     pub field: Field,
     /// Dense correction in the overlap (`None` before it is computed).
@@ -303,35 +310,22 @@ pub(crate) struct OverlapBlend {
     pub used: Vec<bool>,
 }
 
-/// Renders the merged image over `rect` (fixed-layer coordinates).
-pub(crate) fn render_merged(
-    fixed: &Pixels,
-    moving: &Pixels,
-    map: &Mapping,
-    blend: &OverlapBlend,
-    rect: Rect,
-    depth: crate::pixel::Depth,
-) -> Pixels {
-    fn go<T: Channel, F: Channel, M: Channel>(
-        fixed: &Buffer<F>,
-        moving: &Buffer<M>,
-        map: &Mapping,
-        blend: &OverlapBlend,
-        rect: Rect,
-    ) -> Buffer<T> {
+impl Field {
+    pub fn grid(&self) -> GridField<'_> {
+        GridField { origin: self.origin, cell: self.cell, w: self.w as u32, h: self.h as u32, d: &self.d }
+    }
+}
+
+/// [`render`] on the CPU: the reference for [`crate::accel::StitchWarp`].
+pub fn render_cpu(fixed: Option<&Pixels>, moving: &Pixels, map: &Mapping, rect: Rect, depth: Depth) -> Pixels {
+    fn go<T: Channel, M: Channel>(fixed: Option<&Pixels>, moving: &Buffer<M>, map: &Mapping, rect: Rect) -> Buffer<T> {
         Buffer::<T>::from_fn(rect.w, rect.h, |i, j| {
             let (x, y) = (rect.x + i as i32, rect.y + j as i32);
-            if blend.rect.contains(x, y) {
-                let k = (y - blend.rect.y) as usize * blend.rect.w as usize + (x - blend.rect.x) as usize;
-                if blend.used[k] {
-                    let c = blend.rgb[k];
-                    return [c[0], c[1], c[2], 1.0];
+            let a = match fixed {
+                Some(f) if x >= 0 && y >= 0 && (x as u32) < f.width() && (y as u32) < f.height() && map.fixed_used(x as f32, y as f32) => {
+                    f.get(x as u32, y as u32)
                 }
-            }
-            let a = if fixed.in_bounds(x, y) && map.fixed_used(x as f32, y as f32) {
-                fixed.get(x as u32, y as u32)
-            } else {
-                [0.0; 4]
+                _ => [0.0; 4],
             };
             if a[3] >= 1.0 {
                 return a;
@@ -339,10 +333,9 @@ pub(crate) fn render_merged(
             over(a, sample_moving(moving, map, x as f32, y as f32))
         })
     }
-    use crate::pixel::Depth;
     macro_rules! with_out {
         ($t:ty) => {
-            crate::dispatch!(fixed, f => crate::dispatch!(moving, m => Pixels::from_buffer(go::<$t, _, _>(f, m, map, blend, rect))))
+            crate::dispatch!(moving, m => Pixels::from_buffer(go::<$t, _>(fixed, m, map, rect)))
         };
     }
     match depth {
@@ -352,11 +345,60 @@ pub(crate) fn render_merged(
     }
 }
 
+/// Renders `rect` (fixed-layer coordinates) of the moving layer warped by
+/// `map`, with the fixed layer over it if given; on the GPU when there is
+/// one (see [`crate::accel::StitchWarp`]), otherwise with [`render_cpu`].
+pub(crate) fn render(fixed: Option<Source>, moving: Source, map: &Mapping, rect: Rect, depth: Depth) -> Pixels {
+    if let Some(a) = crate::accel::get() {
+        let job = StitchWarp {
+            moving,
+            fixed,
+            hinv: map.hinv.0,
+            field: map.field.grid(),
+            flow: map.flow.as_ref().map(Field::grid),
+            quad_moving: map.quad_moving,
+            quad_fixed: map.quad_fixed,
+            rect,
+            depth,
+        };
+        if let Some(p) = a.stitch_warp(&job) {
+            if (p.width(), p.height(), p.depth()) == (rect.w, rect.h, depth) {
+                return p;
+            }
+        }
+    }
+    render_cpu(fixed.map(|f| &**f.pixels), moving.pixels, map, rect, depth)
+}
+
+/// The merged image over `rect`: the fixed layer over the warped moving
+/// one, with the blended overlap written in.
+pub(crate) fn render_merged(fixed: Source, moving: Source, map: &Mapping, blend: &OverlapBlend, rect: Rect, depth: Depth) -> Pixels {
+    let mut out = render(Some(fixed), moving, map, rect, depth);
+    let r = blend.rect.intersect(&rect);
+    if !r.is_empty() {
+        crate::dispatch!(&mut out, b => {
+            let (bw, w) = (blend.rect.w as usize, b.width as usize);
+            b.data.par_chunks_mut(w * 4).enumerate().skip((r.y - rect.y) as usize).take(r.h as usize).for_each(|(j, row)| {
+                let y = rect.y + j as i32;
+                for x in r.x..r.right() {
+                    let k = (y - blend.rect.y) as usize * bw + (x - blend.rect.x) as usize;
+                    if blend.used[k] {
+                        let c = blend.rgb[k];
+                        let o = (x - rect.x) as usize * 4;
+                        for (ch, v) in [c[0], c[1], c[2], 1.0].into_iter().enumerate() {
+                            row[o + ch] = Channel::from_f32(v);
+                        }
+                    }
+                }
+            });
+        });
+    }
+    out
+}
+
 /// Renders the moving layer warped into place over `rect` (fixed-layer coordinates).
-pub(crate) fn render_warped(moving: &Pixels, map: &Mapping, rect: Rect) -> Pixels {
-    crate::map_pixels!(moving, m => Buffer::from_fn(rect.w, rect.h, |i, j| {
-        sample_moving(m, map, (rect.x + i as i32) as f32, (rect.y + j as i32) as f32)
-    }))
+pub(crate) fn render_warped(moving: Source, map: &Mapping, rect: Rect) -> Pixels {
+    render(None, moving, map, rect, moving.pixels.depth())
 }
 
 /// Reads the fixed layer's pixels inside `r` as RGB + validity (alpha ≥ 0.99
@@ -368,8 +410,9 @@ pub(crate) fn read_fixed(fixed: &Pixels, map: &Mapping, r: Rect) -> (Vec<[f32; 3
 }
 
 /// The moving layer warped into `r` as RGB + validity.
-pub(crate) fn read_warped(moving: &Pixels, map: &Mapping, r: Rect) -> (Vec<[f32; 3]>, Vec<bool>) {
-    crate::dispatch!(moving, b => read_rows(r, |x, y| sample_moving(b, map, x as f32, y as f32)))
+pub(crate) fn read_warped(moving: Source, map: &Mapping, r: Rect) -> (Vec<[f32; 3]>, Vec<bool>) {
+    let px = render_warped(moving, map, r);
+    crate::dispatch!(&px, b => read_rows(r, |x, y| b.get((x - r.x) as u32, (y - r.y) as u32)))
 }
 
 fn read_rows(r: Rect, f: impl Fn(i32, i32) -> Px + Sync) -> (Vec<[f32; 3]>, Vec<bool>) {
@@ -563,7 +606,7 @@ mod tests {
         let src = board(1700, 1000);
         // Fixed photo: the left part. Moving photo: the right part, turned
         // 12° and seen 10% larger, with extra writing in the overlap.
-        let fixed = Pixels::U8(src.crop(Rect::new(0, 0, 1000, 1000)));
+        let fixed = Arc::new(Pixels::U8(src.crop(Rect::new(0, 0, 1000, 1000))));
         let g = Homography::scale(1.0, 1.0);
         let (a, s) = (12f64.to_radians(), 1.0 / 1.1);
         // Moving pixel -> source pixel.
@@ -583,11 +626,11 @@ mod tests {
                 }
             }
         }
-        let moving = Pixels::U8(mv);
+        let moving = Arc::new(Pixels::U8(mv));
         // Click the same spot (a little off on the moving photo).
         let (bx, by) = from_src.project(800.0, 300.0).unwrap();
         let none = |_: f32, _: &str| true;
-        let al = align(&fixed, &moving, [800.0, 300.0], [bx as f32 + 4.0, by as f32 - 3.0], StitchMode::Board, &none).unwrap();
+        let al = align(source(&fixed), source(&moving), [800.0, 300.0], [bx as f32 + 4.0, by as f32 - 3.0], StitchMode::Board, &none).unwrap();
         assert!((al.angle - 12.0).abs() < 2.0, "angle {}", al.angle);
         for (mx, my) in [(100.0, 100.0), (300.0, 700.0), (50.0, 900.0)] {
             let (sx, sy) = to_src.project(mx, my).unwrap();
@@ -599,11 +642,11 @@ mod tests {
             out.merged.get(x as u32, y as u32)[0]
         };
         let opt = MergeOptions { prefer_upper: false, fixed_on_top: true, want_warped: true };
-        let ink = merge(&fixed, &moving, &al, opt, &none).unwrap();
+        let ink = merge(source(&fixed), source(&moving), &al, opt, &none).unwrap();
         assert!(ink.conflicts >= 1);
         assert!(at(&ink) < 0.3, "new ink kept: {}", at(&ink));
         assert!(ink.merged_rect.w > 1500 && ink.warped.is_some());
-        let upper = merge(&fixed, &moving, &al, MergeOptions { prefer_upper: true, ..opt }, &none).unwrap();
+        let upper = merge(source(&fixed), source(&moving), &al, MergeOptions { prefer_upper: true, ..opt }, &none).unwrap();
         assert!(at(&upper) > 0.7, "upper (fixed) layer wins: {}", at(&upper));
     }
     /// Two photos of a document projected onto a board, scrolled by 300
@@ -627,15 +670,15 @@ mod tests {
         // Camera of the second photo: scene -> photo.
         let cam = Homography([a.cos(), -a.sin(), 25.0, a.sin(), a.cos(), -10.0, 0.0, 0.0, 1.0]);
         let cam_inv = cam.inverse().unwrap();
-        let fixed = Pixels::U8(Buffer::from_fn(1200, 900, |x, y| scene(x as f64, y as f64, 0.0)));
-        let moving = Pixels::U8(Buffer::from_fn(1200, 900, |x, y| {
+        let fixed = Arc::new(Pixels::U8(Buffer::from_fn(1200, 900, |x, y| scene(x as f64, y as f64, 0.0))));
+        let moving = Arc::new(Pixels::U8(Buffer::from_fn(1200, 900, |x, y| {
             let (sx, sy) = cam_inv.project(x as f64, y as f64).unwrap();
             scene(sx, sy, 300.0)
-        }));
+        })));
         // Document point (500, 450): at scene y 505 in the first photo, 235 in the second.
         let (mx, my) = cam.project(600.0, 235.0).unwrap();
         let none = |_: f32, _: &str| true;
-        let al = align(&fixed, &moving, [600.0, 505.0], [mx as f32, my as f32], StitchMode::Projection, &none).unwrap();
+        let al = align(source(&fixed), source(&moving), [600.0, 505.0], [mx as f32, my as f32], StitchMode::Projection, &none).unwrap();
         assert!(al.quad_fixed.is_some() && al.quad_moving.is_some());
         for (sx, sy) in [(300.0, 200.0), (800.0, 300.0), (500.0, 400.0)] {
             let (px, py) = cam.project(sx, sy).unwrap();
@@ -643,7 +686,7 @@ mod tests {
             let want = (sx as f32, sy as f32 + 270.0);
             assert!((p[0] - want.0).hypot(p[1] - want.1) < 2.0, "({sx},{sy}) -> {p:?}, want {want:?}");
         }
-        let out = merge(&fixed, &moving, &al, MergeOptions { prefer_upper: false, fixed_on_top: true, want_warped: false }, &none).unwrap();
+        let out = merge(source(&fixed), source(&moving), &al, MergeOptions { prefer_upper: false, fixed_on_top: true, want_warped: false }, &none).unwrap();
         // Only the projected document is kept: about 900 wide, 700 + 270 tall.
         let r = out.merged_rect;
         assert!((880..=960).contains(&r.w) && (940..=1020).contains(&r.h), "{r:?}");

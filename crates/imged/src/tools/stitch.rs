@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, Align2, Color32, FontId, Painter, RichText, Stroke, Ui};
 use imged_core::layer::LayerId;
-use imged_core::ops::stitch::{self, Alignment, MergeOptions, StitchApply, StitchMode, StitchOutput};
+use imged_core::ops::stitch::{self, Alignment, MergeOptions, Source, StitchApply, StitchMode, StitchOutput};
 use imged_core::{Command, Document, Pixels, Vec2};
 
 use super::{Button, PointerEvent, PointerKind, Tool, ToolCtx, ToolKind};
@@ -148,8 +148,13 @@ impl StitchTool {
         };
         self.aligned = None;
         let mode = self.mode;
+        // What changed in place since the GPU last saw the layers (so its
+        // textures and proxies are brought up to date).
+        let pending = |id| ctx.doc.layer(id).and_then(|l| l.changes());
+        let (pf, pm) = (pending(a.layer), pending(b.layer));
         self.spawn((a.layer, b.layer), (fixed.clone(), moving.clone()), "Aligning", move |p| {
-            JobResult::Aligned(stitch::align(&fixed, &moving, a.local, b.local, mode, p))
+            let (f, m) = (Source { pixels: &fixed, pending: pf }, Source { pixels: &moving, pending: pm });
+            JobResult::Aligned(stitch::align(f, m, a.local, b.local, mode, p))
         });
     }
 
@@ -165,7 +170,11 @@ impl StitchTool {
         let (fi, mi) = (ctx.doc.index_of(fid).unwrap_or(0), ctx.doc.index_of(mid).unwrap_or(0));
         let opt = MergeOptions { prefer_upper: self.prefer_upper, fixed_on_top: fi > mi, want_warped: self.keep_sources };
         let al = al.al.clone();
-        self.spawn((fid, mid), (fixed.clone(), moving.clone()), "Merging", move |p| JobResult::Merged(stitch::merge(&fixed, &moving, &al, opt, p)));
+        // The pixels are the ones aligned (unchanged since, checked above), so
+        // nothing is pending for them beyond what align already uploaded.
+        self.spawn((fid, mid), (fixed.clone(), moving.clone()), "Merging", move |p| {
+            JobResult::Merged(stitch::merge(stitch::source(&fixed), stitch::source(&moving), &al, opt, p))
+        });
     }
 
     /// Checks the background job; returns true while it is still running.
