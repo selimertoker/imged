@@ -1,5 +1,5 @@
 // GPU versions of imged_core::ops::convolve::convolve_cpu and
-// imged_core::ops::transform::resize_cpu (see gpu_filters.rs). The math and
+// imged_core::ops::transform::resize_cpu (see filters.rs). The math and
 // its order follow the CPU code, so results match it to float rounding.
 //
 // Pixels travel as u32 words in their own depth: 8-bit RGBA = 1 word,

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/imged-core", "crates/imged"]
+members = ["crates/imged-core", "crates/imged-gpu", "crates/imged"]
 
 [workspace.package]
 version = "0.1.0"

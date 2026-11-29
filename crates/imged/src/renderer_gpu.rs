@@ -1,12 +1,10 @@
 //! GPU canvas renderer (wgpu): layers live in GPU textures and are
 //! composited in a shader every time the document changes.
 //!
-//! - Every layer (hidden ones too) and every preview is a texture, kept
-//!   between frames and keyed by its pixel buffer. Edits upload only what
-//!   changed ([`imged_core::pixels::Changes`]); a buffer that moved or was
-//!   copied (copy on write) reuses or duplicates the old texture on the GPU.
-//!   8-bit layers are `Rgba8Unorm`, 16-bit and float layers `Rgba16Float`
-//!   (half precision: HDR values survive, memory stays at 8 bytes a pixel).
+//! - Every layer (hidden ones too) and every preview is a texture in the
+//!   shared [`imged_gpu::Store`], kept between frames; edits upload only
+//!   what changed. 8-bit layers are `Rgba8Unorm`, 16-bit and float layers
+//!   `Rgba32Float` (full precision).
 //! - Layers are drawn bottom to top into a premultiplied `Rgba16Float`
 //!   canvas with "over" blending. A filter layer reads that canvas and
 //!   writes the filtered result into a second one (ping-pong, only
@@ -18,15 +16,15 @@
 //! - A display pass applies the view exposure / sRGB encoding into an 8-bit
 //!   texture with mipmaps (smooth when zoomed out, crisp pixels when zoomed
 //!   in), which egui draws directly.
-//! - Layer thumbnails are made on the GPU by halving each layer level by
-//!   level (like mipmaps) down to thumbnail size, after each operation.
+//! - Layer thumbnails are drawn from 64 px proxies ([`imged_gpu::Gpu::proxy`]),
+//!   after each operation.
 //!
 //! Exports, filters and tools keep using the CPU compositor
 //! (`imged_core::composite`), which stays the reference. When the canvas or
 //! a layer is larger than the GPU allows, the CPU renderer is used instead.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 use eframe::egui::{self, Color32, Painter, Rect, TextureId};
 use eframe::egui_wgpu::{self, wgpu};
@@ -34,6 +32,7 @@ use imged_core::mask::Mask;
 use imged_core::ops::transform::Homography;
 use imged_core::pixels::Changes;
 use imged_core::{Document, LayerId, Pixels, Rect as IRect};
+use imged_gpu::{key_of, Gpu};
 
 use crate::renderer::{CanvasRenderer, CpuTiledRenderer, Thumbs};
 use crate::state::DisplaySettings;
@@ -41,7 +40,7 @@ use crate::view::ViewXform;
 
 const ACC_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const OUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-/// Layers are halved until their longer side is at most this (thumbnails).
+/// Thumbnails are drawn from proxies at most this big.
 const THUMB_PX: u32 = 64;
 
 /// Shader parameters for one pass (matches `Params` in gpu.wgsl).
@@ -57,44 +56,6 @@ struct Params {
     src: [f32; 4],
     mask_rect: [f32; 4],
     fx: [f32; 4],
-}
-
-/// A layer (or preview) texture.
-struct LayerTex {
-    pixels: Weak<Pixels>,
-    tex: wgpu::Texture,
-    bind: wgpu::BindGroup,
-    size: (u32, u32),
-    format: wgpu::TextureFormat,
-    /// The layer at thumbnail size, premultiplied (see [`GpuRenderer::small`]).
-    small: Option<Small>,
-    /// Changed since `small` was made.
-    stale: bool,
-}
-
-impl LayerTex {
-    fn bytes(&self) -> u64 {
-        let px = match self.format {
-            wgpu::TextureFormat::Rgba8Unorm => 4,
-            _ => 8,
-        };
-        self.size.0 as u64 * self.size.1 as u64 * px + self.small.as_ref().map_or(0, |s| s.bytes())
-    }
-}
-
-struct Small {
-    size: (u32, u32),
-    #[allow(dead_code)]
-    tex: wgpu::Texture,
-    /// As a plain texture (display pass) and with a linear sampler.
-    bind: wgpu::BindGroup,
-    sampled: wgpu::BindGroup,
-}
-
-impl Small {
-    fn bytes(&self) -> u64 {
-        self.size.0 as u64 * self.size.1 as u64 * 8
-    }
 }
 
 /// A finished thumbnail, registered with egui.
@@ -136,7 +97,6 @@ struct Pipes {
     filter: wgpu::RenderPipeline,
     display: wgpu::RenderPipeline,
     mip: wgpu::RenderPipeline,
-    down: wgpu::RenderPipeline,
     small: wgpu::RenderPipeline,
     params_layout: wgpu::BindGroupLayout,
     tex_layout: wgpu::BindGroupLayout,
@@ -205,9 +165,10 @@ pub struct GpuRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     egui: Arc<egui::mutex::RwLock<egui_wgpu::Renderer>>,
+    /// The layer textures live here (shared with the accelerator).
+    gpu: Arc<Gpu>,
     max_dim: u32,
     pipes: Pipes,
-    layers: HashMap<usize, LayerTex>,
     acc: Option<Acc>,
     out: Option<Out>,
     tex_id: Option<TextureId>,
@@ -226,11 +187,8 @@ pub struct GpuRenderer {
     thumbs_for: Option<u64>,
     /// Used for documents too large for the GPU.
     cpu: Option<CpuTiledRenderer>,
-    /// Everything must be uploaded and drawn again (e.g. after the CPU fallback).
+    /// Everything must be drawn again (e.g. after the CPU fallback).
     force: bool,
-    /// Pixels uploaded so far (to check that edits upload only changes).
-    #[cfg_attr(not(test), allow(dead_code))]
-    uploaded: std::cell::Cell<u64>,
     /// The GPU adapter, for the View menu.
     pub adapter: String,
 }
@@ -248,20 +206,9 @@ fn tex_layout_entry(binding: u32, filterable: bool) -> wgpu::BindGroupLayoutEntr
     }
 }
 
-/// The texture format for a layer's pixels.
-fn format_of(px: &Pixels) -> wgpu::TextureFormat {
-    match px {
-        Pixels::U8(_) => wgpu::TextureFormat::Rgba8Unorm,
-        _ => wgpu::TextureFormat::Rgba16Float,
-    }
-}
-
-fn key_of(px: &Arc<Pixels>) -> usize {
-    Arc::as_ptr(px) as usize
-}
-
 impl GpuRenderer {
-    pub fn new(rs: &egui_wgpu::RenderState) -> Self {
+    /// `gpu`: made from the same device as `rs`.
+    pub fn new(rs: &egui_wgpu::RenderState, gpu: Arc<Gpu>) -> Self {
         let device = rs.device.clone();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("imged canvas"),
@@ -280,10 +227,8 @@ impl GpuRenderer {
                 count: None,
             }],
         });
-        let tex_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("imged texture"),
-            entries: &[tex_layout_entry(0, false)],
-        });
+        // Layer textures and the canvas are bound the same way.
+        let tex_layout = gpu.store().layout().clone();
         let mask_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("imged mask"),
             entries: &[tex_layout_entry(1, false)],
@@ -356,7 +301,6 @@ impl GpuRenderer {
             filter: pipeline("imged filter", &[p, t, t], "vs_full", "fs_filter", ACC_FORMAT, None),
             display: pipeline("imged display", &[p, None, t], "vs_full", "fs_display", OUT_FORMAT, None),
             mip: pipeline("imged mip", &[None, None, None, mip], "vs_full", "fs_mip", OUT_FORMAT, None),
-            down: pipeline("imged thumbnail level", &[p, t], "vs_full", "fs_down", ACC_FORMAT, None),
             small: pipeline("imged thumbnail draw", &[p, None, None, mip], "vs_quad", "fs_small", ACC_FORMAT, Some(over)),
             linear: device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("imged linear"),
@@ -378,12 +322,12 @@ impl GpuRenderer {
         GpuRenderer {
             adapter: format!("{} ({:?})", info.name, info.backend),
             max_dim: limits.max_texture_dimension_2d,
+            gpu,
             no_mask: mask_bind(&device, &rs.queue, &pipes.mask_layout, &Mask::new(IRect::new(0, 0, 1, 1))),
             device,
             queue: rs.queue.clone(),
             egui: rs.renderer.clone(),
             pipes,
-            layers: HashMap::new(),
             acc: None,
             out: None,
             tex_id: None,
@@ -398,7 +342,6 @@ impl GpuRenderer {
             thumbs_for: None,
             cpu: None,
             force: true,
-            uploaded: Default::default(),
         }
     }
 
@@ -501,114 +444,6 @@ impl GpuRenderer {
         }
     }
 
-    /// Uploads `r` (layer coordinates) of `px` into `tex`.
-    fn write(&self, tex: &wgpu::Texture, px: &Pixels, r: IRect) {
-        let r = r.intersect(&px.rect());
-        if r.is_empty() {
-            return;
-        }
-        self.uploaded.set(self.uploaded.get() + r.area());
-        let w = px.width() as usize;
-        let at = |y: i32| wgpu::TexelCopyTextureInfo {
-            texture: tex,
-            mip_level: 0,
-            origin: wgpu::Origin3d { x: r.x as u32, y: y as u32, z: 0 },
-            aspect: wgpu::TextureAspect::All,
-        };
-        if let Pixels::U8(b) = px {
-            let start = (r.y as usize * w + r.x as usize) * 4;
-            let layout = wgpu::TexelCopyBufferLayout { offset: start as u64, bytes_per_row: Some(w as u32 * 4), rows_per_image: None };
-            let size = wgpu::Extent3d { width: r.w, height: r.h, depth_or_array_layers: 1 };
-            self.queue.write_texture(at(r.y), &b.data, layout, size);
-            return;
-        }
-        // Converted to half floats a band of rows at a time (bounded memory).
-        let band = (1 << 20) / r.w.max(1) as i32 + 1;
-        let mut y = r.y;
-        while y < r.bottom() {
-            let rows = band.min(r.bottom() - y);
-            let mut data: Vec<half::f16> = Vec::with_capacity(r.w as usize * rows as usize * 4);
-            for row in y..y + rows {
-                let i = (row as usize * w + r.x as usize) * 4;
-                let n = r.w as usize * 4;
-                match px {
-                    Pixels::F32(b) => data.extend(b.data[i..i + n].iter().map(|v| half::f16::from_f32(*v))),
-                    Pixels::U16(b) => data.extend(b.data[i..i + n].iter().map(|v| half::f16::from_f32(*v as f32 / 65535.0))),
-                    Pixels::U8(_) => unreachable!(),
-                }
-            }
-            let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(r.w * 8), rows_per_image: None };
-            let size = wgpu::Extent3d { width: r.w, height: rows as u32, depth_or_array_layers: 1 };
-            self.queue.write_texture(at(y), bytemuck::cast_slice(&data), layout, size);
-            y += rows;
-        }
-    }
-
-    fn insert(&mut self, px: &Arc<Pixels>, tex: wgpu::Texture) {
-        let bind = self.tex_bind(&tex.create_view(&Default::default()));
-        let t = LayerTex {
-            pixels: Arc::downgrade(px),
-            tex,
-            bind,
-            size: (px.width(), px.height()),
-            format: format_of(px),
-            small: None,
-            stale: true,
-        };
-        self.layers.insert(key_of(px), t);
-    }
-
-    /// Makes sure `px` is on the GPU and up to date, given what changed in
-    /// it since the last frame. Returns false if it is too large.
-    fn upload(&mut self, px: &Arc<Pixels>, changes: Option<Changes>) -> bool {
-        if !self.fits_px(px) {
-            return false;
-        }
-        let key = key_of(px);
-        let size = (px.width(), px.height());
-        let format = format_of(px);
-        let fits = |t: &LayerTex| t.size == size && t.format == format;
-        let current = self.layers.get(&key).is_some_and(|t| fits(t) && t.pixels.upgrade().is_some_and(|p| Arc::ptr_eq(&p, px)));
-        if current && !self.force {
-            if let Some(c) = changes.filter(|c| !c.area.is_empty()) {
-                let t = self.layers.get_mut(&key).unwrap();
-                t.stale = true;
-                let tex = t.tex.clone();
-                self.write(&tex, px, c.area);
-            }
-            return true;
-        }
-        // A buffer that moved or was copied from one already on the GPU.
-        let from = changes.and_then(|c| c.from).filter(|f| !self.force && *f != key && self.layers.get(f).is_some_and(fits));
-        if let (Some(from), Some(c)) = (from, changes) {
-            if self.layers[&from].pixels.strong_count() == 0 {
-                // The old buffer is gone (it moved): the texture is ours now.
-                let mut t = self.layers.remove(&from).unwrap();
-                t.pixels = Arc::downgrade(px);
-                t.stale = true;
-                self.layers.insert(key, t);
-            } else {
-                let tex = self.texture("imged layer", size, format, 1, false);
-                let mut enc = self.device.create_command_encoder(&Default::default());
-                enc.copy_texture_to_texture(
-                    self.layers[&from].tex.as_image_copy(),
-                    tex.as_image_copy(),
-                    wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
-                );
-                // Before the upload below (queued writes run before the next submit).
-                self.queue.submit([enc.finish()]);
-                self.insert(px, tex);
-            }
-            let tex = self.layers[&key].tex.clone();
-            self.write(&tex, px, c.area);
-            return true;
-        }
-        let tex = self.texture("imged layer", size, format, 1, false);
-        self.write(&tex, px, px.rect());
-        self.insert(px, tex);
-        true
-    }
-
     /// Uploads what changed in the document's layers and previews, and
     /// frees textures nothing refers to any more. Hidden layers keep theirs.
     fn upload_all(&mut self, doc: &mut Document) {
@@ -622,18 +457,24 @@ impl GpuRenderer {
             let c = doc.take_preview_changes(id);
             todo.push((doc.preview[&id].pixels.clone(), c));
         }
+        let mut store = self.gpu.store();
+        if self.force {
+            store.clear();
+        }
         // Layers first: previews may start as copies of them.
         for (px, c) in &todo {
-            self.upload(px, *c);
+            store.upload(px, *c);
         }
         let used: HashSet<usize> = todo.iter().map(|(px, _)| key_of(px)).collect();
         drop(todo);
-        self.layers.retain(|k, _| used.contains(k));
+        store.retain(&used);
         self.force = false;
     }
 
     fn render(&mut self, doc: &Document, display: &DisplaySettings) {
         let size = (doc.width.max(1), doc.height.max(1));
+        let gpu = self.gpu.clone();
+        let store = gpu.store();
 
         // The live preview, unless a CPU renderer turned it into pixels.
         let live = doc.live().filter(|_| !doc.live_materialized());
@@ -662,7 +503,7 @@ impl GpuRenderer {
                 None => (&l.pixels, l.offset),
             };
             let key = key_of(px);
-            if !self.layers.contains_key(&key) {
+            if store.get(key).is_none() {
                 continue;
             }
             let bounds = IRect::new(offset.0, offset.1, px.width(), px.height());
@@ -743,7 +584,7 @@ impl GpuRenderer {
                         Pipe::Warp => &self.pipes.warp,
                     });
                     r.set_bind_group(0, &self.params.bind, &[off(slot)]);
-                    r.set_bind_group(1, &self.layers[&key].bind, &[]);
+                    r.set_bind_group(1, &store.get(key).unwrap().bind, &[]);
                     if !matches!(pipe, Pipe::Layer) {
                         r.set_bind_group(2, mask_bind, &[]);
                     }
@@ -754,7 +595,7 @@ impl GpuRenderer {
                     let mut r = pass(&mut enc, &acc.views[1 - cur], true);
                     r.set_pipeline(&self.pipes.filter);
                     r.set_bind_group(0, &self.params.bind, &[off(slot)]);
-                    r.set_bind_group(1, &self.layers[&key].bind, &[]);
+                    r.set_bind_group(1, &store.get(key).unwrap().bind, &[]);
                     r.set_bind_group(2, &acc.binds[cur], &[]);
                     r.draw(0..3, 0..1);
                     drop(r);
@@ -777,44 +618,6 @@ impl GpuRenderer {
             r.draw(0..3, 0..1);
         }
         self.queue.submit([enc.finish()]);
-    }
-
-    /// Halves `src` level by level (like mipmaps) until it is thumbnail
-    /// sized; the last level is kept, premultiplied.
-    fn small(&self, enc: &mut wgpu::CommandEncoder, src: &wgpu::BindGroup, size: (u32, u32), slots: (u32, u32, u32)) -> Small {
-        let mut size = size;
-        let mut levels: Vec<(wgpu::Texture, wgpu::BindGroup)> = Vec::new();
-        loop {
-            let halve = size.0.max(size.1) > THUMB_PX;
-            if !levels.is_empty() && !halve {
-                break;
-            }
-            let slot = match (levels.is_empty(), halve) {
-                (true, true) => slots.0,
-                (true, false) => slots.1,
-                _ => slots.2,
-            };
-            if halve {
-                size = (size.0.div_ceil(2), size.1.div_ceil(2));
-            }
-            let tex = self.texture("imged thumbnail level", size, ACC_FORMAT, 1, true);
-            let view = tex.create_view(&Default::default());
-            {
-                let mut r = pass(enc, &view, true);
-                r.set_pipeline(&self.pipes.down);
-                r.set_bind_group(0, &self.thumb_params.bind, &[slot * self.align]);
-                r.set_bind_group(1, levels.last().map_or(src, |l| &l.1), &[]);
-                r.draw(0..3, 0..1);
-            }
-            let bind = self.tex_bind(&view);
-            levels.push((tex, bind));
-            if !halve {
-                break;
-            }
-        }
-        let (tex, bind) = levels.pop().unwrap();
-        let sampled = self.sampled_bind(&tex.create_view(&Default::default()));
-        Small { size, tex, bind, sampled }
     }
 
     /// The 8-bit thumbnail texture for `key`, registered with egui.
@@ -845,15 +648,9 @@ impl GpuRenderer {
 
     /// Remakes the thumbnails of layers that changed (and of groups).
     fn update_thumbs(&mut self, doc: &Document) {
-        // Slots: first level (premultiply, halve), copy (premultiply),
-        // further levels (halve), to 8 bits, then one per group member.
-        let mut params = vec![
-            Params { fx: [1.0, 2.0, 0.0, 0.0], ..Default::default() },
-            Params { fx: [1.0, 1.0, 0.0, 0.0], ..Default::default() },
-            Params { fx: [0.0, 2.0, 0.0, 0.0], ..Default::default() },
-            Params { adj0: [1.0, 0.0, 0.0, 0.0], ..Default::default() },
-        ];
-        let to8 = 3 * self.align;
+        // Slots: to 8 bits, then one per group member.
+        let mut params = vec![Params { adj0: [1.0, 0.0, 0.0, 0.0], ..Default::default() }];
+        let to8 = 0;
         // Group members, drawn into the group's thumbnail.
         struct Group {
             key: u64,
@@ -889,26 +686,27 @@ impl GpuRenderer {
         }
         self.thumb_params.write(&self.device, &self.queue, &self.pipes.params_layout, self.align, &params);
 
-        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("imged thumbnails") });
-        // Small versions of every changed layer.
-        let keys: Vec<usize> = self.layers.iter().filter(|(_, t)| t.stale || t.small.is_none()).map(|(k, _)| *k).collect();
-        for k in &keys {
-            let t = &self.layers[k];
-            let small = self.small(&mut enc, &t.bind, t.size, (0, 1, 2));
-            let t = self.layers.get_mut(k).unwrap();
-            t.small = Some(small);
-            t.stale = false;
+        // Proxies of the layers (kept by the store until a layer changes).
+        let mut smalls: HashMap<usize, (wgpu::BindGroup, wgpu::BindGroup, (u32, u32))> = HashMap::new();
+        for l in &doc.layers {
+            let key = key_of(&l.pixels);
+            if smalls.contains_key(&key) {
+                continue;
+            }
+            if let Some(p) = self.gpu.proxy(&l.pixels, None, THUMB_PX) {
+                smalls.insert(key, (self.tex_bind(&p.view), self.sampled_bind(&p.view), p.size));
+            }
         }
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("imged thumbnails") });
         let mut keep = HashSet::new();
         for (id, key) in singles {
-            let Some(size) = self.layers.get(&key).and_then(|t| t.small.as_ref()).map(|s| s.size) else { continue };
+            let Some((bind, _, size)) = smalls.get(&key) else { continue };
             keep.insert(id);
-            let view = self.thumb_target(id, size);
-            let small = self.layers[&key].small.as_ref().unwrap();
+            let view = self.thumb_target(id, *size);
             let mut r = pass(&mut enc, &view, true);
             r.set_pipeline(&self.pipes.display);
             r.set_bind_group(0, &self.thumb_params.bind, &[to8]);
-            r.set_bind_group(2, &small.bind, &[]);
+            r.set_bind_group(2, bind, &[]);
             r.draw(0..3, 0..1);
         }
         for g in groups {
@@ -919,9 +717,9 @@ impl GpuRenderer {
                 let mut r = pass(&mut enc, &view, true);
                 r.set_pipeline(&self.pipes.small);
                 for (key, slot) in &g.members {
-                    let Some(small) = self.layers.get(key).and_then(|t| t.small.as_ref()) else { continue };
+                    let Some((_, sampled, _)) = smalls.get(key) else { continue };
                     r.set_bind_group(0, &self.thumb_params.bind, &[slot * self.align]);
-                    r.set_bind_group(3, &small.sampled, &[]);
+                    r.set_bind_group(3, sampled, &[]);
                     r.draw(0..6, 0..1);
                 }
             }
@@ -944,7 +742,7 @@ impl GpuRenderer {
 
     /// GPU memory used by the canvas, layers, previews and thumbnails.
     fn gpu_bytes(&self) -> u64 {
-        let layers: u64 = self.layers.values().map(LayerTex::bytes).sum();
+        let layers = self.gpu.store().bytes();
         let canvas = self.acc.as_ref().map_or(0, |a| a.size.0 as u64 * a.size.1 as u64 * 8 * a.views.len() as u64);
         // The display texture and its mip levels (about a third more).
         let out = self.out.as_ref().map_or(0, |o| o.size.0 as u64 * o.size.1 as u64 * 4 * 4 / 3);
@@ -1044,11 +842,12 @@ impl CanvasRenderer for GpuRenderer {
             for l in doc.layers.iter_mut() {
                 l.take_changes();
             }
-            self.cpu.get_or_insert_with(|| {
-                // A fresh renderer draws everything.
+            if self.cpu.is_none() {
+                // A fresh renderer draws everything; the textures aren't needed.
                 doc.mark_all_dirty();
-                CpuTiledRenderer::default()
-            });
+                self.cpu = Some(CpuTiledRenderer::default());
+                self.gpu.store().clear();
+            }
             self.cpu.as_mut().unwrap().sync(ctx, doc, display);
             self.force = true;
             return;
@@ -1116,6 +915,8 @@ impl CanvasRenderer for GpuRenderer {
 
 impl Drop for GpuRenderer {
     fn drop(&mut self) {
+        // The CPU renderer takes over: free the layer textures.
+        self.gpu.store().clear();
         let mut egui = self.egui.write();
         if let Some(id) = self.tex_id.take() {
             egui.free_texture(&id);
@@ -1222,7 +1023,7 @@ mod tests {
             return;
         };
         let mut doc = test_doc();
-        let mut r = GpuRenderer::new(&rs);
+        let mut r = GpuRenderer::new(&rs, Gpu::new(&rs.adapter, &rs.device, &rs.queue));
         let ctx = egui::Context::default();
         for display in [
             DisplaySettings::default(),
@@ -1256,13 +1057,13 @@ mod tests {
         assert!(worst <= 3, "after an edit, GPU and CPU differ by up to {worst}/255");
         // Only the change was uploaded: the layer kept its texture.
         let key = key_of(&doc.layers[1].pixels);
-        assert!(r.layers.contains_key(&key));
+        assert!(r.gpu.store().get(key).is_some());
 
         // Hidden layers keep their textures.
-        let n = r.layers.len();
+        let keys: Vec<usize> = doc.layers.iter().map(|l| key_of(&l.pixels)).collect();
         doc.toggle_visible(id);
         r.sync(&ctx, &mut doc, &display);
-        assert_eq!(r.layers.len(), n);
+        assert!(keys.iter().all(|k| r.gpu.store().get(*k).is_some()));
         doc.toggle_visible(id);
 
         // Thumbnails exist for every layer, and the memory readout counts them.
@@ -1292,12 +1093,12 @@ mod tests {
         };
         let mut doc = test_doc();
         let ctx = egui::Context::default();
-        let mut r = GpuRenderer::new(&rs);
+        let mut r = GpuRenderer::new(&rs, Gpu::new(&rs.adapter, &rs.device, &rs.queue));
         let display = DisplaySettings::default();
         r.sync(&ctx, &mut doc, &display);
         let (id, base, off) = (doc.layers[1].id, doc.layers[1].pixels.clone(), doc.layers[1].offset);
         doc.set_preview_copy(id, Arc::new((*base).clone()), off, &base);
-        let start = r.uploaded.get();
+        let start = r.gpu.store().uploaded;
         for i in 0..3 {
             let area = imged_core::Rect::new(2 + i * 5, 3, 4, 4);
             let px = doc.preview_mut_in(id, area, area.translate(off.0, off.1)).unwrap();
@@ -1308,18 +1109,18 @@ mod tests {
             }
             r.sync(&ctx, &mut doc, &display);
             compare(&r, &doc, &format!("stroke {i}"));
-            assert_eq!(r.uploaded.get() - start, 16 * (i as u64 + 1), "only the painted pixels are uploaded");
+            assert_eq!(r.gpu.store().uploaded - start, 16 * (i as u64 + 1), "only the painted pixels are uploaded");
         }
         // The preview's texture is a copy; the layer keeps its own.
-        assert!(r.layers.contains_key(&key_of(&doc.preview[&id].pixels)));
-        assert!(r.layers.contains_key(&key_of(&base)));
+        assert!(r.gpu.store().get(key_of(&doc.preview[&id].pixels)).is_some());
+        assert!(r.gpu.store().get(key_of(&base)).is_some());
         // Committing hands the preview's texture to the layer.
         let p = doc.take_preview(id).unwrap();
         doc.layer_mut(id).unwrap().pixels = p.pixels;
         doc.mark_all_dirty();
-        let before = r.uploaded.get();
+        let before = r.gpu.store().uploaded;
         r.sync(&ctx, &mut doc, &display);
-        assert_eq!(r.uploaded.get(), before);
+        assert_eq!(r.gpu.store().uploaded, before);
         // An edit of a layer whose buffer is shared (undo history, ...) is
         // copied on the GPU, then only the edit is uploaded.
         let shared = doc.layers[1].pixels.clone();
@@ -1327,7 +1128,7 @@ mod tests {
         doc.layer_mut(id).unwrap().edit_region(seq, "t", imged_core::Rect::new(0, 0, 2, 2), |p| p.set(0, 0, [0.0, 1.0, 0.0, 1.0]));
         doc.mark_all_dirty();
         r.sync(&ctx, &mut doc, &display);
-        assert_eq!(r.uploaded.get() - before, 4);
+        assert_eq!(r.gpu.store().uploaded - before, 4);
         compare(&r, &doc, "edit of a shared buffer");
         drop(shared);
     }
@@ -1345,7 +1146,7 @@ mod tests {
         let top = doc.layers[2].id;
         doc.set_active(top);
         let ctx = egui::Context::default();
-        let mut r = GpuRenderer::new(&rs);
+        let mut r = GpuRenderer::new(&rs, Gpu::new(&rs.adapter, &rs.device, &rs.queue));
         let display = DisplaySettings::default();
         let quad = [Vec2::new(-2.0, 18.0), Vec2::new(40.0, 22.0), Vec2::new(36.0, 47.0), Vec2::new(2.0, 40.0)];
         for sel in [false, true] {

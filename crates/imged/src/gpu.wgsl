@@ -9,9 +9,8 @@
 //
 // Live previews (imged_core::ops::transform::LiveEffect) are drawn from
 // the layer textures: `fs_fx` adjusts a layer (or cuts the selection out of
-// it), `fs_warp` maps it through a homography. Thumbnails are built by
-// halving layers (`fs_down`, like mipmap levels) and drawing the small
-// versions (`fs_small`).
+// it), `fs_warp` maps it through a homography. Group thumbnails draw
+// their members' proxies (`fs_small`; proxies come from imged-gpu).
 
 struct Params {
     // x, y, w, h of the layer (canvas pixels)
@@ -34,7 +33,6 @@ struct Params {
     mask_rect: vec4<f32>,
     // fs_fx: mode (0 adjust, 1 cut out the selection), mask on, -, clamp to 0..1
     // fs_warp: -, mask on, bilinear
-    // fs_down: premultiply the source, factor (1 or 2)
     fx: vec4<f32>,
 };
 
@@ -316,33 +314,6 @@ fn fs_warp(v: VOut) -> @location(0) vec4<f32> {
 }
 
 // ----- thumbnails ------------------------------------------------------------
-
-// One level down: the (premultiplied) average of each factor x factor block.
-@fragment
-fn fs_down(v: VOut) -> @location(0) vec4<f32> {
-    let q = vec2<i32>(floor(v.pos.xy));
-    let f = i32(P.fx.y);
-    let dims = vec2<i32>(textureDimensions(layer_tex));
-    var acc = vec4<f32>(0.0);
-    var n = 0.0;
-    for (var dy = 0; dy < f; dy++) {
-        for (var dx = 0; dx < f; dx++) {
-            let p = q * f + vec2<i32>(dx, dy);
-            if inside(p, dims) {
-                var s = textureLoad(layer_tex, p, 0);
-                if P.fx.x > 0.5 {
-                    s = vec4<f32>(s.rgb * s.a, s.a);
-                }
-                acc += s;
-                n += 1.0;
-            }
-        }
-    }
-    if n == 0.0 {
-        return vec4<f32>(0.0);
-    }
-    return acc / n;
-}
 
 // A small (premultiplied) layer stretched over `rect`.
 @fragment

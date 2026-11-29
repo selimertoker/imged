@@ -63,6 +63,8 @@ pub struct ImgedApp {
     renderer: Box<dyn CanvasRenderer>,
     /// The wgpu device, when eframe runs on wgpu (for the GPU renderer).
     gpu_state: Option<eframe::egui_wgpu::RenderState>,
+    /// The GPU side (layer textures, proxies, filters) on the window's device.
+    gpu: Option<std::sync::Arc<imged_gpu::Gpu>>,
     /// View → "GPU rendering" (remembered).
     use_gpu: bool,
     /// View → "GPU filters" (remembered): convolution and resizing on the GPU.
@@ -125,7 +127,12 @@ impl ImgedApp {
             last_canvas_rect: egui::Rect::NOTHING,
             last_doc_size: (0, 0),
             renderer: Box::new(CpuTiledRenderer::default()),
-            gpu_state: cc.wgpu_render_state.clone().inspect(crate::gpu_filters::register),
+            gpu_state: cc.wgpu_render_state.clone(),
+            gpu: cc.wgpu_render_state.as_ref().map(|rs| {
+                let gpu = imged_gpu::Gpu::new(&rs.adapter, &rs.device, &rs.queue);
+                gpu.register();
+                gpu
+            }),
             use_gpu: std::env::var("IMGED_RENDERER").map_or(true, |v| !v.eq_ignore_ascii_case("cpu")),
             renderer_is_gpu: false,
             gpu_filters: true,
@@ -212,8 +219,8 @@ impl ImgedApp {
         if want == self.renderer_is_gpu {
             return;
         }
-        self.renderer = match (&self.gpu_state, want) {
-            (Some(rs), true) => Box::new(crate::renderer_gpu::GpuRenderer::new(rs)),
+        self.renderer = match (&self.gpu_state, &self.gpu, want) {
+            (Some(rs), Some(gpu), true) => Box::new(crate::renderer_gpu::GpuRenderer::new(rs, gpu.clone())),
             _ => Box::new(CpuTiledRenderer::default()),
         };
         self.renderer_is_gpu = want;

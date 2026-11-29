@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 imged-core = { path = "../imged-core", default-features = false }
+imged-gpu = { path = "../imged-gpu" }
 eframe = { version = "0.37", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts", "clipboard"] }
 rfd = "0.17"
 arboard = { version = "3.7", features = ["wayland-data-control"] }
@@ -18,8 +19,6 @@ serde_json = "1"
 shell-words = "1"
 # Casting pixel data and shader parameters to bytes for the GPU renderer.
 bytemuck = { version = "1", features = ["derive"] }
-# Half-precision floats for 16-bit and float layer textures.
-half = { version = "2", features = ["bytemuck"] }
 
 [dev-dependencies]
 # Waiting for the headless GPU device in the renderer test.

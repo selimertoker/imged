@@ -142,6 +142,19 @@ impl Layer {
         crate::pixels::Changes::edit(&mut self.changes, &mut self.pixels, r)
     }
 
+    /// What changed in place since the renderer last took the changes,
+    /// without clearing them (for uploading the layer elsewhere too).
+    pub fn changes(&self) -> Option<crate::pixels::Changes> {
+        self.changes.filter(|c| c.to == Arc::as_ptr(&self.pixels) as usize)
+    }
+
+    /// A proxy (small copy) of the layer, at most `max_side` px on its
+    /// longer side; made on the GPU when one is registered. See
+    /// [`crate::ops::proxy`].
+    pub fn proxy(&self, max_side: u32) -> crate::ops::proxy::Proxy {
+        crate::ops::proxy::proxy(&self.pixels, self.changes(), max_side)
+    }
+
     /// Returns and clears the area changed in place since the last call
     /// (layer coordinates), for renderers that keep a copy of the pixels.
     pub fn take_changes(&mut self) -> Option<crate::pixels::Changes> {

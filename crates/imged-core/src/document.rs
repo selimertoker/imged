@@ -391,6 +391,13 @@ impl Document {
         self.preview.remove(&id)
     }
 
+    /// What changed in `id`'s preview since the renderer last took it,
+    /// without clearing it.
+    pub fn preview_changes(&self, id: LayerId) -> Option<crate::pixels::Changes> {
+        let p = self.preview.get(&id)?;
+        p.changes.filter(|c| c.to == Arc::as_ptr(&p.pixels) as usize)
+    }
+
     /// Returns and clears what changed in `id`'s preview since the last call.
     pub fn take_preview_changes(&mut self, id: LayerId) -> Option<crate::pixels::Changes> {
         let p = self.preview.get_mut(&id)?;
