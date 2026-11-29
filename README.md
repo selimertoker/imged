@@ -386,9 +386,10 @@ window can use it too.
   uploaded.
   * On the GPU: `gpu.proxy(&layer.pixels, layer.changes(), 2048)` returns a
     `GpuProxy` (texture, view, size, format, factor) for further GPU work.
-  * On the CPU: `gpu.read_proxy(&p)` brings it back in the layer's depth
-    (`U8`, `U16`, or `F32` from the half floats), straight alpha (an
-    `imged_core::ops::proxy::Proxy`).
+  * On the CPU: `gpu.read_proxy(&p)` brings it back as it is stored, with
+    no conversion: an `imged_core::ops::proxy::Proxy` whose `ProxyPixels`
+    are `U8`, `U16` or `F16` (half floats). `get(x, y)` reads a pixel as
+    floats, `to_pixels()` turns it into layer pixels when needed.
   * Through imged-core, without knowing about the GPU: `layer.proxy(2048)`
     (or `ops::proxy::proxy`) uses the GPU when one is registered and the
     same halving on the CPU (`proxy_cpu`) otherwise. Tests check both give

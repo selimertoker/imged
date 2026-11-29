@@ -23,7 +23,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
-use imged_core::ops::proxy::proxy_size;
+use imged_core::ops::proxy::{proxy_size, ProxyPixels};
 use imged_core::pixels::Changes;
 use imged_core::{Buffer, Depth, Pixels, Rect};
 
@@ -425,10 +425,10 @@ impl Store {
         let size = (p.pixels.width(), p.pixels.height());
         let (depth, format) = (px.depth(), self.proxy_format(px.depth()));
         let bytes: Vec<u8> = match (&p.pixels, format) {
-            (Pixels::U8(b), _) => b.data.clone(),
-            (Pixels::U16(b), wgpu::TextureFormat::Rgba16Unorm) => bytemuck::cast_slice(&b.data).to_vec(),
-            (Pixels::U16(b), _) => bytemuck::cast_slice(&b.data.iter().map(|v| *v as f32 / 65535.0).collect::<Vec<f32>>()).to_vec(),
-            (Pixels::F32(b), _) => bytemuck::cast_slice(&b.data.iter().map(|v| half::f16::from_f32(*v)).collect::<Vec<_>>()).to_vec(),
+            (ProxyPixels::U8(b), _) => b.data.clone(),
+            (ProxyPixels::U16(b), wgpu::TextureFormat::Rgba16Unorm) => bytemuck::cast_slice(&b.data).to_vec(),
+            (ProxyPixels::U16(b), _) => bytemuck::cast_slice(&b.data.iter().map(|v| *v as f32 / 65535.0).collect::<Vec<f32>>()).to_vec(),
+            (ProxyPixels::F16 { data, .. }, _) => bytemuck::cast_slice(data).to_vec(),
         };
         let texture = self.texture("imged proxy", size, format, false);
         self.queue.write_texture(
@@ -475,21 +475,20 @@ impl Store {
         Some(out)
     }
 
-    /// Brings a proxy to the CPU, in the layer's depth (straight alpha).
+    /// Brings a proxy to the CPU as it is stored (straight alpha): 8-bit,
+    /// 16-bit, or half floats for float layers.
     pub fn read_proxy(&self, p: &GpuProxy) -> Option<imged_core::ops::proxy::Proxy> {
         let bytes = self.read(&p.texture, p.size)?;
         let (width, height) = p.size;
         let pixels = match (p.depth, p.format) {
-            (Depth::U8, _) => Pixels::U8(Buffer { width, height, data: bytes }),
-            (Depth::U16, wgpu::TextureFormat::Rgba16Unorm) => Pixels::U16(Buffer { width, height, data: bytemuck::pod_collect_to_vec(&bytes) }),
+            (Depth::U8, _) => ProxyPixels::U8(Buffer { width, height, data: bytes }),
+            (Depth::U16, wgpu::TextureFormat::Rgba16Unorm) => ProxyPixels::U16(Buffer { width, height, data: bytemuck::pod_collect_to_vec(&bytes) }),
             (Depth::U16, _) => {
                 let f: Vec<f32> = bytemuck::pod_collect_to_vec(&bytes);
-                Pixels::U16(Buffer { width, height, data: f.iter().map(|v| (v.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16).collect() })
+                ProxyPixels::U16(Buffer { width, height, data: f.iter().map(|v| (v.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16).collect() })
             }
-            (Depth::F32, _) => {
-                let h: Vec<half::f16> = bytemuck::pod_collect_to_vec(&bytes);
-                Pixels::F32(Buffer { width, height, data: h.iter().map(|v| v.to_f32()).collect() })
-            }
+            // Half floats as they are.
+            (Depth::F32, _) => ProxyPixels::F16 { width, height, data: bytemuck::pod_collect_to_vec(&bytes) },
         };
         Some(imged_core::ops::proxy::Proxy { pixels, factor: p.factor })
     }

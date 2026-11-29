@@ -1432,6 +1432,7 @@ dependencies = [
  "ag-psd",
  "flate2",
  "fontdb",
+ "half",
  "image",
  "jxl-oxide",
  "libheif-rs",
