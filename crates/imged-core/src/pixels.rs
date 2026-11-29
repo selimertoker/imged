@@ -181,3 +181,44 @@ mod tests {
         assert_eq!(a.depth(), Depth::U8);
     }
 }
+
+/// What changed in a shared pixel buffer since a renderer last asked, so
+/// it can update its copy (e.g. a GPU texture) instead of re-uploading.
+///
+/// Changing an `Arc<Pixels>` in place can move it to a new `Arc` (copy on
+/// write when shared, or a cheap move when a renderer holds a `Weak` to
+/// it): `from` then names the buffer the changes started from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Changes {
+    /// Changed area (buffer coordinates).
+    pub area: crate::geom::Rect,
+    /// Address of the buffer before the first change, when it moved.
+    pub from: Option<usize>,
+    /// Address of the buffer after the last change: the record is only
+    /// valid while the owner still holds that buffer.
+    pub to: usize,
+}
+
+impl Changes {
+    /// Changes `arc` in place inside `area`, recording it in `slot`.
+    pub fn edit<'a>(slot: &mut Option<Changes>, arc: &'a mut std::sync::Arc<Pixels>, area: crate::geom::Rect) -> &'a mut Pixels {
+        let before = std::sync::Arc::as_ptr(arc) as usize;
+        std::sync::Arc::make_mut(arc);
+        let after = std::sync::Arc::as_ptr(arc) as usize;
+        *slot = Some(match *slot {
+            // Changes since the buffer the record describes.
+            Some(c) if c.to == before => Changes { area: c.area.union(&area), from: c.from.or((before != after).then_some(before)), to: after },
+            _ => Changes { area, from: (before != after).then_some(before), to: after },
+        });
+        std::sync::Arc::get_mut(arc).expect("unique after make_mut")
+    }
+
+    /// A buffer that starts as a copy of `from`.
+    pub fn copy_of(from: &std::sync::Arc<Pixels>, new: &std::sync::Arc<Pixels>) -> Changes {
+        Changes {
+            area: crate::geom::Rect::default(),
+            from: Some(std::sync::Arc::as_ptr(from) as usize),
+            to: std::sync::Arc::as_ptr(new) as usize,
+        }
+    }
+}

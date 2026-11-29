@@ -62,67 +62,7 @@ impl StitchMode {
 /// Whether this build can stitch (it needs OpenCV).
 pub const AVAILABLE: bool = cfg!(feature = "stitch");
 
-/// A 3×3 projective transform, row-major, mapping (x, y, 1).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Homography(pub [f64; 9]);
-
-impl Homography {
-    pub const IDENTITY: Homography = Homography([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
-
-    /// Maps a point; `None` when it lands at or behind the horizon.
-    #[inline]
-    pub fn apply(&self, x: f64, y: f64) -> Option<(f64, f64)> {
-        let m = &self.0;
-        let w = m[6] * x + m[7] * y + m[8];
-        if w <= 1e-9 {
-            return None;
-        }
-        Some(((m[0] * x + m[1] * y + m[2]) / w, (m[3] * x + m[4] * y + m[5]) / w))
-    }
-
-    pub fn mul(&self, o: &Homography) -> Homography {
-        let (a, b) = (&self.0, &o.0);
-        let mut r = [0.0; 9];
-        for i in 0..3 {
-            for j in 0..3 {
-                r[i * 3 + j] = (0..3).map(|k| a[i * 3 + k] * b[k * 3 + j]).sum();
-            }
-        }
-        Homography(r)
-    }
-
-    pub fn inverse(&self) -> Option<Homography> {
-        let m = &self.0;
-        let c00 = m[4] * m[8] - m[5] * m[7];
-        let c01 = m[5] * m[6] - m[3] * m[8];
-        let c02 = m[3] * m[7] - m[4] * m[6];
-        let det = m[0] * c00 + m[1] * c01 + m[2] * c02;
-        if det.abs() < 1e-12 || !det.is_finite() {
-            return None;
-        }
-        let inv = [
-            c00,
-            m[2] * m[7] - m[1] * m[8],
-            m[1] * m[5] - m[2] * m[4],
-            c01,
-            m[0] * m[8] - m[2] * m[6],
-            m[2] * m[3] - m[0] * m[5],
-            c02,
-            m[1] * m[6] - m[0] * m[7],
-            m[0] * m[4] - m[1] * m[3],
-        ];
-        let mut r = [0.0; 9];
-        for i in 0..9 {
-            r[i] = inv[i] / det;
-        }
-        Some(Homography(r))
-    }
-
-    /// Diagonal scaling `diag(sx, sy, 1)`.
-    pub fn scale(sx: f64, sy: f64) -> Homography {
-        Homography([sx, 0.0, 0.0, 0.0, sy, 0.0, 0.0, 0.0, 1.0])
-    }
-}
+pub use crate::ops::transform::Homography;
 
 /// A smooth 2D displacement field sampled on a regular grid. Node (i, j)
 /// sits at `origin + (i, j) * cell`; samples are bilinear and clamp to the
@@ -191,7 +131,7 @@ pub struct Alignment {
 impl Alignment {
     /// Maps a moving-layer point to the fixed layer (forward, approximate field).
     pub fn forward(&self, x: f32, y: f32) -> Option<[f32; 2]> {
-        let (fx, fy) = self.h.apply(x as f64, y as f64)?;
+        let (fx, fy) = self.h.project(x as f64, y as f64)?;
         let d = self.field.sample(fx as f32, fy as f32);
         Some([fx as f32 + d[0], fy as f32 + d[1]])
     }
@@ -298,7 +238,7 @@ impl Mapping {
             y += d[1];
         }
         let d = self.field.sample(x, y);
-        let (mx, my) = self.hinv.apply((x - d[0]) as f64, (y - d[1]) as f64)?;
+        let (mx, my) = self.hinv.project((x - d[0]) as f64, (y - d[1]) as f64)?;
         if let Some(q) = &self.quad_moving {
             if !in_quad(q, mx as f32, my as f32) {
                 return None;
@@ -528,8 +468,8 @@ mod tests {
     fn homography_inverse_round_trip() {
         let h = Homography([0.9, 0.05, 30.0, -0.1, 1.1, -12.0, 1e-5, -2e-5, 1.0]);
         let hi = h.inverse().unwrap();
-        let (x, y) = h.apply(123.0, 456.0).unwrap();
-        let (bx, by) = hi.apply(x, y).unwrap();
+        let (x, y) = h.project(123.0, 456.0).unwrap();
+        let (bx, by) = hi.project(x, y).unwrap();
         assert!((bx - 123.0).abs() < 1e-6 && (by - 456.0).abs() < 1e-6);
         let id = h.mul(&hi);
         for (i, v) in id.0.iter().enumerate() {
@@ -629,12 +569,12 @@ mod tests {
         // Moving pixel -> source pixel.
         let to_src = Homography([s * a.cos(), -s * a.sin(), 650.0, s * a.sin(), s * a.cos(), 60.0, 0.0, 0.0, 1.0]).mul(&g);
         let mut mv = Buffer::<u8>::from_fn(1000, 1000, |x, y| {
-            let (sx, sy) = to_src.apply(x as f64, y as f64).unwrap();
+            let (sx, sy) = to_src.project(x as f64, y as f64).unwrap();
             src.sample_bilinear(sx as f32 + 0.5, sy as f32 + 0.5)
         });
         // New ink only in the moving photo, centered at source (850, 520).
         let from_src = to_src.inverse().unwrap();
-        let (nx, ny) = from_src.apply(850.0, 520.0).unwrap();
+        let (nx, ny) = from_src.project(850.0, 520.0).unwrap();
         // An "X" written in between the two photos.
         for t in -25..=25 {
             for w in -2..=2 {
@@ -645,12 +585,12 @@ mod tests {
         }
         let moving = Pixels::U8(mv);
         // Click the same spot (a little off on the moving photo).
-        let (bx, by) = from_src.apply(800.0, 300.0).unwrap();
+        let (bx, by) = from_src.project(800.0, 300.0).unwrap();
         let none = |_: f32, _: &str| true;
         let al = align(&fixed, &moving, [800.0, 300.0], [bx as f32 + 4.0, by as f32 - 3.0], StitchMode::Board, &none).unwrap();
         assert!((al.angle - 12.0).abs() < 2.0, "angle {}", al.angle);
         for (mx, my) in [(100.0, 100.0), (300.0, 700.0), (50.0, 900.0)] {
-            let (sx, sy) = to_src.apply(mx, my).unwrap();
+            let (sx, sy) = to_src.project(mx, my).unwrap();
             let p = al.forward(mx as f32, my as f32).unwrap();
             assert!((p[0] - sx as f32).hypot(p[1] - sy as f32) < 1.5, "({mx},{my}) -> {p:?}, want ({sx},{sy})");
         }
@@ -689,16 +629,16 @@ mod tests {
         let cam_inv = cam.inverse().unwrap();
         let fixed = Pixels::U8(Buffer::from_fn(1200, 900, |x, y| scene(x as f64, y as f64, 0.0)));
         let moving = Pixels::U8(Buffer::from_fn(1200, 900, |x, y| {
-            let (sx, sy) = cam_inv.apply(x as f64, y as f64).unwrap();
+            let (sx, sy) = cam_inv.project(x as f64, y as f64).unwrap();
             scene(sx, sy, 300.0)
         }));
         // Document point (500, 450): at scene y 505 in the first photo, 235 in the second.
-        let (mx, my) = cam.apply(600.0, 235.0).unwrap();
+        let (mx, my) = cam.project(600.0, 235.0).unwrap();
         let none = |_: f32, _: &str| true;
         let al = align(&fixed, &moving, [600.0, 505.0], [mx as f32, my as f32], StitchMode::Projection, &none).unwrap();
         assert!(al.quad_fixed.is_some() && al.quad_moving.is_some());
         for (sx, sy) in [(300.0, 200.0), (800.0, 300.0), (500.0, 400.0)] {
-            let (px, py) = cam.apply(sx, sy).unwrap();
+            let (px, py) = cam.project(sx, sy).unwrap();
             let p = al.forward(px as f32, py as f32).unwrap();
             let want = (sx as f32, sy as f32 + 270.0);
             assert!((p[0] - want.0).hypot(p[1] - want.1) < 2.0, "({sx},{sy}) -> {p:?}, want {want:?}");

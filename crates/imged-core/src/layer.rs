@@ -81,6 +81,9 @@ pub struct Layer {
     /// Set for shape and text layers: the pixels are its rendering.
     pub object: Option<Arc<LayerObject>>,
     pub history: LayerHistory,
+    /// Pixels changed in place since a renderer last took them. Replacing
+    /// `pixels` with a new buffer needs no entry: renderers notice it.
+    changes: Option<crate::pixels::Changes>,
 }
 
 impl Layer {
@@ -97,6 +100,7 @@ impl Layer {
             filter: LayerFilter::default(),
             object: None,
             history: LayerHistory::default(),
+            changes: None,
         }
     }
 
@@ -126,8 +130,35 @@ impl Layer {
         Rect::new(self.offset.0, self.offset.1, self.width(), self.height())
     }
 
+    /// The pixels for changing in place (the whole layer counts as changed;
+    /// see [`Layer::pixels_mut_in`]).
     pub fn pixels_mut(&mut self) -> &mut Pixels {
-        Arc::make_mut(&mut self.pixels)
+        let r = self.pixels.rect();
+        self.pixels_mut_in(r)
+    }
+
+    /// The pixels for changing in place, only inside `r` (layer coordinates).
+    pub fn pixels_mut_in(&mut self, r: Rect) -> &mut Pixels {
+        crate::pixels::Changes::edit(&mut self.changes, &mut self.pixels, r)
+    }
+
+    /// What changed in place since the renderer last took the changes,
+    /// without clearing them (for uploading the layer elsewhere too).
+    pub fn changes(&self) -> Option<crate::pixels::Changes> {
+        self.changes.filter(|c| c.to == Arc::as_ptr(&self.pixels) as usize)
+    }
+
+    /// A proxy (small copy) of the layer, at most `max_side` px on its
+    /// longer side; made on the GPU when one is registered. See
+    /// [`crate::ops::proxy`].
+    pub fn proxy(&self, max_side: u32) -> crate::ops::proxy::Proxy {
+        crate::ops::proxy::proxy(&self.pixels, self.changes(), max_side)
+    }
+
+    /// Returns and clears the area changed in place since the last call
+    /// (layer coordinates), for renderers that keep a copy of the pixels.
+    pub fn take_changes(&mut self) -> Option<crate::pixels::Changes> {
+        self.changes.take().filter(|c| c.to == Arc::as_ptr(&self.pixels) as usize)
     }
 
     fn push(&mut self, mut patch: Patch) {
@@ -153,7 +184,7 @@ impl Layer {
             return;
         }
         let before = self.pixels.crop(rect);
-        edit(self.pixels_mut());
+        edit(self.pixels_mut_in(rect));
         self.record_region(seq, label, rect, before);
     }
 
@@ -299,7 +330,7 @@ impl Layer {
         match &patch.kind {
             PatchKind::Region { x, y, before, after } => {
                 let src = if backwards { before } else { after };
-                self.pixels_mut().paste(src, *x, *y);
+                self.pixels_mut_in(Rect::new(*x, *y, src.width(), src.height())).paste(src, *x, *y);
                 Rect::new(*x, *y, src.width(), src.height()).translate(self.offset.0, self.offset.1)
             }
             PatchKind::Full { before, after } => {

@@ -5,16 +5,20 @@
 //! the image is too large for the device).
 //!
 //! Accelerated today: convolution and resizing, the operations doing enough
-//! work per pixel to be worth sending the pixels to the GPU and back.
+//! work per pixel to be worth sending the pixels to the GPU and back, and
+//! proxies (small copies of layers, see [`crate::ops::proxy`]), which the
+//! GPU makes from the layers it already holds.
 //! Per-pixel color filters, flips and warps are cheaper on the CPU (rayon)
 //! than the round trip.
 
 use std::any::Any;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use crate::ops::convolve::Kernel;
+use crate::ops::proxy::Proxy;
 use crate::pixel::Channel;
+use crate::pixels::{Changes, Pixels};
 
 /// Pixels handed to an accelerator: interleaved RGBA, straight alpha.
 pub enum ImageData<'a> {
@@ -47,6 +51,12 @@ pub trait Accelerator: Send + Sync {
     /// [`crate::ops::transform::resize`]): rows with `horiz`, then columns
     /// with `vert`, giving an image `horiz.starts.len()` × `vert.starts.len()`.
     fn resize(&self, w: u32, h: u32, src: ImageData, horiz: &AxisWeights, vert: &AxisWeights) -> Option<ImageOut>;
+    /// A proxy of `px` (see [`crate::ops::proxy::proxy`]); `pending`: what
+    /// changed in it in place since it was last uploaded.
+    fn proxy(&self, px: &Arc<Pixels>, pending: Option<Changes>, max_side: u32) -> Option<Proxy> {
+        let _ = (px, pending, max_side);
+        None
+    }
 }
 
 static ACCEL: OnceLock<Box<dyn Accelerator>> = OnceLock::new();

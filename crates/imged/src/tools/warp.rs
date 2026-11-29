@@ -2,7 +2,7 @@
 //! layer's bounds.
 
 use eframe::egui::{self, Color32, CursorIcon, Painter, Stroke, StrokeKind, Ui};
-use imged_core::ops::transform::{plan_warp, rect_corners, scope_pivot, shear_quad, tilt_angle_for, tilt_quad, Edge, Scope};
+use imged_core::ops::transform::{live_warp, rect_corners, scope_pivot, shear_quad, tilt_angle_for, tilt_quad, Edge, Scope};
 use imged_core::{Command, Document, Rect, Vec2};
 
 use super::{PointerEvent, PointerKind, Tool, ToolCtx, ToolKind};
@@ -113,10 +113,8 @@ impl WarpTool {
             ctx.doc.clear_preview();
             return;
         }
-        match plan_warp(ctx.doc, "Warp", self.quad(b), self.scope) {
-            Some(plan) => plan.preview(ctx.doc),
-            None => ctx.doc.clear_preview(),
-        }
+        let fx = live_warp(ctx.doc, self.quad(b), self.scope);
+        ctx.doc.set_live(fx);
     }
 
     fn reset(&mut self, ctx: &mut ToolCtx) {

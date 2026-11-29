@@ -95,8 +95,8 @@ fn dlt(src: &[[f64; 2]], dst: &[[f64; 2]]) -> Option<Homography> {
     let (ts, td) = (normalizer(src), normalizer(dst));
     let mut ata = [[0.0f64; 9]; 9];
     for (s, d) in src.iter().zip(dst) {
-        let (x, y) = ts.apply(s[0], s[1])?;
-        let (u, v) = td.apply(d[0], d[1])?;
+        let (x, y) = ts.project(s[0], s[1])?;
+        let (u, v) = td.project(d[0], d[1])?;
         let r1 = [-x, -y, -1.0, 0.0, 0.0, 0.0, u * x, u * y, u];
         let r2 = [0.0, 0.0, 0.0, -x, -y, -1.0, v * x, v * y, v];
         for i in 0..9 {
@@ -178,7 +178,7 @@ pub(crate) fn ransac(src: &[[f32; 2]], dst: &[[f32; 2]], model: Model, thr: f64)
     let inliers = |h: &Homography| -> Vec<bool> {
         src.iter()
             .zip(&dst)
-            .map(|(s, d)| h.apply(s[0], s[1]).is_some_and(|(x, y)| (x - d[0]).powi(2) + (y - d[1]).powi(2) <= thr2))
+            .map(|(s, d)| h.project(s[0], s[1]).is_some_and(|(x, y)| (x - d[0]).powi(2) + (y - d[1]).powi(2) <= thr2))
             .collect()
     };
     let count = |m: &[bool]| m.iter().filter(|v| **v).count();
@@ -361,7 +361,7 @@ mod tests {
         let mut dst = Vec::new();
         for i in 0..300 {
             let p = [rng.below(1000) as f64, rng.below(800) as f64];
-            let (x, y) = h.apply(p[0], p[1]).unwrap();
+            let (x, y) = h.project(p[0], p[1]).unwrap();
             let q = if i % 3 == 0 { [rng.below(1000) as f64, rng.below(800) as f64] } else { [x + 0.3, y - 0.2] };
             src.push([p[0] as f32, p[1] as f32]);
             dst.push([q[0] as f32, q[1] as f32]);
@@ -369,7 +369,7 @@ mod tests {
         let (e, m) = ransac(&src, &dst, Model::Homography, 2.0).unwrap();
         assert!(m.iter().filter(|v| **v).count() >= 195);
         for p in [[100.0, 100.0], [900.0, 700.0], [500.0, 50.0]] {
-            let (a, b) = (h.apply(p[0], p[1]).unwrap(), e.apply(p[0], p[1]).unwrap());
+            let (a, b) = (h.project(p[0], p[1]).unwrap(), e.project(p[0], p[1]).unwrap());
             assert!((a.0 - b.0).hypot(a.1 - b.1) < 1.0, "{a:?} vs {b:?}");
         }
     }
@@ -379,12 +379,12 @@ mod tests {
         let a = 0.3f64;
         let h = Homography([1.2 * a.cos(), -1.2 * a.sin(), 5.0, 1.2 * a.sin(), 1.2 * a.cos(), -7.0, 0.0, 0.0, 1.0]);
         let src: Vec<[f32; 2]> = (0..20).map(|i| [(i * 37 % 200) as f32, (i * 53 % 150) as f32]).collect();
-        let mut dst: Vec<[f32; 2]> = src.iter().map(|p| { let (x, y) = h.apply(p[0] as f64, p[1] as f64).unwrap(); [x as f32, y as f32] }).collect();
+        let mut dst: Vec<[f32; 2]> = src.iter().map(|p| { let (x, y) = h.project(p[0] as f64, p[1] as f64).unwrap(); [x as f32, y as f32] }).collect();
         dst[3] = [0.0, 0.0];
         let (e, m) = ransac(&src, &dst, Model::Similarity, 1.0).unwrap();
         assert!(!m[3] && m.iter().filter(|v| **v).count() == 19);
-        let (x, y) = e.apply(50.0, 60.0).unwrap();
-        let (x2, y2) = h.apply(50.0, 60.0).unwrap();
+        let (x, y) = e.project(50.0, 60.0).unwrap();
+        let (x2, y2) = h.project(50.0, 60.0).unwrap();
         assert!((x - x2).hypot(y - y2) < 1e-6);
     }
 

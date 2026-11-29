@@ -8,7 +8,7 @@
 //! and applied with Apply / Enter (or when switching tools).
 
 use eframe::egui::{self, Color32, CursorIcon, Painter, RichText, Stroke, StrokeKind, Ui};
-use imged_core::ops::transform::{plan_resize_to, plan_warp, rect_corners, scope_pivot, effective_scope, ResizeFilter, Scope};
+use imged_core::ops::transform::{live_resize_to, live_warp, rect_corners, scope_pivot, effective_scope, ResizeFilter, Scope};
 use imged_core::{Command, Document, Rect, Vec2};
 
 use super::{PointerEvent, PointerKind, Tool, ToolCtx, ToolKind};
@@ -126,15 +126,13 @@ impl ResizeTool {
             return;
         }
         self.previewed = Some(key);
-        let plan = if self.resize_mode {
-            plan_resize_to(ctx.doc, bounds(&q), self.filter, self.scope)
+        // Drawn by the renderer from a description: cheap at any size.
+        let fx = if self.resize_mode {
+            live_resize_to(ctx.doc, bounds(&q), self.filter, self.scope)
         } else {
-            plan_warp(ctx.doc, "Warp", q, self.scope)
+            live_warp(ctx.doc, q, self.scope)
         };
-        match plan {
-            Some(p) => p.preview(ctx.doc),
-            None => ctx.doc.clear_preview(),
-        }
+        ctx.doc.set_live(fx);
     }
 
     fn changed(&self) -> bool {

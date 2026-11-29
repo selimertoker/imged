@@ -46,8 +46,9 @@ cargo run --release -p imged -- [image] [more images as layers…]
   `cargo run --release -p imged --features stitch`. Packages:
   `libopencv-dev clang libclang-dev` (Debian/Ubuntu), `opencv-devel clang-devel`
   (Fedora), `opencv clang` (Arch). Without it the tool is shown but can't run.
-* Run the core tests with `cargo test -p imged-core` (add `--features stitch`
-  to include the stitching tests).
+* Run the tests with `cargo test` (the GPU tests use any adapter wgpu
+  finds, software ones included, and are skipped without one). Add
+  `--features imged/stitch` to include the stitching tests.
 
 ## The window
 
@@ -285,7 +286,8 @@ flattened into one level; masks, blend modes and effects in files from other
 programs are not applied). PSD has one bit depth per file, so a project is
 saved at its deepest layer's depth (8-bit, 16-bit or 32-bit float), and on
 reopening every layer has that depth. Open projects are autosaved every
-minute when they have changed, to a folder with a random name that is
+minute when they have changed (in the background, never in the middle of a
+stroke or drag), to a folder with a random name that is
 different for every running copy of imged, such as
 `/tmp/imged-autosave-3f9c1a7e/` (File menu shows the exact one). The title bar shows
 `*` while there are unsaved changes.
@@ -308,7 +310,8 @@ or any channel with alpha), and convolution. The convolution kernel is a text bo
 comma-separated rows that you can paste into; fractions like `1/16` work and
 the numbers are re-aligned in columns when you leave the box. Its presets
 follow the selected size (3×3 to 9×9): box blur, Gaussian blur, motion blur,
-**low pass** (a windowed sinc cutting off at half the Nyquist frequency) and
+**low pass** (sinc weights with the cutoff at 1/size cycles per pixel, so
+every tap is used and bigger kernels blur more) and
 **high pass** (the image minus its low pass, around mid-gray, so flat areas
 turn gray and details stand out), plus sharpen, edge detect, emboss and
 Sobel. **Alpha** goes
@@ -331,29 +334,51 @@ field, so typing "12" in a field whose minimum is 3 works.
 ## GPU rendering
 
 The canvas is drawn by `GpuRenderer` (`renderer_gpu.rs`, `gpu.wgsl`), on the
-same wgpu device as the window:
+same wgpu device as the window. The GPU work that has nothing to do with the
+window (layer textures, proxies, compute filters) is in the `imged-gpu`
+crate (see *The imged-gpu crate*), which the renderer shares:
 
-* Every visible layer (or its live preview) is kept in a GPU texture, so an
-  edit uploads only the changed rectangle. 8-bit layers are `Rgba8Unorm`;
-  16-bit and float layers are `Rgba32Float`, so HDR values are kept.
+* Every layer (hidden ones too) and every preview is kept in a GPU texture.
+  Edits record what they changed, so only that is uploaded: a brush dab
+  sends a few hundred pixels, a move sends nothing. When an edit gives a
+  layer a new buffer (copy on write, e.g. a buffer shared with the undo
+  history), the old texture is reused or copied on the GPU instead of
+  uploading the whole layer again. Textures have the layer's own depth:
+  8-bit layers are `Rgba8Unorm`, 16-bit layers `Rgba16Unorm` and float
+  layers `Rgba32Float`, so the GPU holds exactly the same values as the CPU.
 * A shader draws the layers bottom to top into a premultiplied 16-bit float
   canvas with "over" blending. A filter layer reads what is below and writes
-  the filtered result into a second canvas texture, so filter layers (and
-  their masks and opacity) work exactly as on the CPU.
+  the filtered result into a second canvas texture (only allocated while
+  there are filter layers), so filter layers (and their masks and opacity)
+  work exactly as on the CPU.
+* **Live previews on the GPU.** While you drag the Rotate, Resize, Warp,
+  Perspective or Shear tools, or move the color sliders, nothing is computed
+  on the CPU: the document only holds a description of the preview (a
+  homography, or the adjustments, plus the selection), and the shader draws
+  the layer through it, with the same bilinear or nearest sampling as the
+  final result. Applying computes the full-quality result once. The CPU
+  renderer turns the same description into pixels instead.
 * A display pass applies the view exposure and sRGB encoding into an 8-bit
   texture with mipmaps: smooth when zoomed out, crisp pixels when zoomed in.
+* **Thumbnails** are made on the GPU, after each finished operation (not
+  during strokes or drags), from 64 px proxies of the layers (see below);
+  group thumbnails are drawn from their members' proxies.
+* The status bar shows the memory in use: **RAM** for the image, previews
+  and undo history (shared pixels counted once), **GPU** for the textures.
 
 The CPU compositor stays the reference: a test renders a document with
 8/16-bit and float layers, offsets, opacity and filter layers on both and
-checks they match within 1–3 levels out of 255. **View → GPU rendering**
+checks they match within 1–3 levels out of 255. Other tests check that each
+live preview (with and without a selection) matches the CPU's, and that a
+painting stroke uploads exactly the painted pixels. **View → GPU rendering**
 (remembered) switches back to the CPU renderer, whose 512 px tiles are
 re-composited where the image changed.
 
 ## GPU filters
 
 Convolution and resizing (the Resize tool, Image → Resize, and the scaling
-done by transforms) run as compute shaders on the GPU (`gpu_filters.rs`,
-`gpu_filters.wgsl`). These are the operations that do enough work per pixel
+done by transforms) run as compute shaders on the GPU (`imged-gpu`'s
+`filters.rs`, `filters.wgsl`). These are the operations that do enough work per pixel
 to be worth sending the pixels to the graphics card and back: a 9×9 kernel
 is 81 multiply-adds per channel per pixel. Pixels are sent in their own
 depth (8-bit images as 4 bytes per pixel), and the results match the CPU's
@@ -361,14 +386,68 @@ within one 8-bit level (a test checks every preset, edge mode and resize
 filter at all three depths).
 
 The core library stays GPU-free: `imged_core::accel` is a small hook that
-the GUI registers the GPU implementation with. Every operation keeps its CPU
-code (`convolve_cpu`, `resize_cpu`), used when there is no GPU, when the
-image is larger than the device's buffer limits, and by a future CLI.
-**View → GPU filters** (remembered) switches it off to compare.
+`imged-gpu` implements. Every operation keeps its CPU code (`convolve_cpu`,
+`resize_cpu`, `proxy_cpu`), used when there is no GPU or the image is larger
+than the device's limits. **View → GPU filters** (remembered) switches the
+hook off to compare.
 
 Per-pixel color filters, flips, rotations and warps stay on the CPU. They do
 so little work per pixel that copying the image to the GPU and back would
 take longer than running them on all CPU cores.
+
+## The imged-gpu crate
+
+`crates/imged-gpu` holds the wgpu code that isn't about the window. It
+depends on `imged-core` and `wgpu` only (no egui), so a program without a
+window can use it too.
+
+* **Getting a device.** `Gpu::new(adapter, device, queue)` uses an existing
+  device (the GUI hands over eframe's); `Gpu::headless()` asks wgpu for one
+  without a window (`WGPU_BACKEND`, `WGPU_ADAPTER_NAME` and
+  `WGPU_POWER_PREF` choose it). `gpu.register()` makes it imged-core's
+  accelerator.
+* **Layer textures** (`Store`, `gpu.store()`): kept between uses and keyed by
+  the layer's pixel buffer, uploaded with only what changed, shared by the
+  canvas renderer and everything else, so a layer is on the GPU once. They
+  have the layer's depth (8-bit, 16-bit, 32-bit float). 16-bit textures
+  need wgpu's `TEXTURE_FORMAT_16BIT_NORM` feature: create the device with
+  `imged_gpu::wanted_features(&adapter)` (the GUI and `headless()` do).
+  Without it, 16-bit layers use 32-bit floats, which hold every 16-bit
+  value exactly.
+* **Hardware filtering.** Every layer texture and proxy has a bind group for
+  exact pixels (`bind`, read with `textureLoad`) and, where its format can
+  be filtered on this GPU, one with a linear, clamp-to-edge sampler
+  (`sampled`, read with `textureSample` for the hardware's bilinear
+  blending; layout `store.sampled_layout()`). 8 and 16-bit textures can
+  always be filtered; 32-bit float ones need wgpu's `FLOAT32_FILTERABLE`
+  feature, which `wanted_features` also requests (most desktop GPUs with
+  Vulkan have it). `store.filterable(depth)` says whether a depth can be
+  sampled this way; work that needs it can use the CPU otherwise.
+* **Proxies**: a layer halved level by level (2×2 averages in premultiplied
+  alpha and full float precision, like mipmap levels, by compute shaders)
+  until its longer side is at most the size asked for, then stored with
+  straight alpha and kept until the layer changes. Proxies of 8-bit layers
+  are 8-bit (`Rgba8Unorm`), of 16-bit layers 16-bit (`Rgba16Unorm`), and of
+  float layers 32-bit floats (`Rgba32Float`). Each proxy pixel covers exactly
+  `factor`×`factor` layer pixels, so positions map back exactly. Devices
+  without compute shaders get the same proxies computed on the CPU and
+  uploaded.
+  * On the GPU: `gpu.proxy(&layer.pixels, layer.changes(), 2048)` returns a
+    `GpuProxy` (texture, view, `bind`, `sampled`, size, format, factor) for
+    further GPU work.
+  * On the CPU: `gpu.read_proxy(&p)` brings it back in the layer's depth
+    (`U8`, `U16` or `F32`) without conversion, straight alpha (an
+    `imged_core::ops::proxy::Proxy`).
+  * Through imged-core, without knowing about the GPU: `layer.proxy(2048)`
+    (or `ops::proxy::proxy`) uses the GPU when one is registered and the
+    same halving on the CPU (`proxy_cpu`) otherwise. Tests check both give
+    the same pixels at every depth (within one level of 8/16-bit rounding,
+    and float rounding for float layers).
+  * `layer.changes()` passes edits the renderer hasn't uploaded yet without
+    taking them from it; uploading them twice is harmless. For work on
+    another thread, take the pixels and `changes()` together on the UI
+    thread.
+* **Compute filters**: convolution and resizing (see *GPU filters*).
 
 ## Architecture
 
@@ -377,29 +456,34 @@ crates/
   imged-core/   headless library, no GUI dependencies
     pixel.rs      Channel trait (u8/u16/f32), Depth, alpha math
     buffer.rs     Buffer<T: Channel>, generic pixel storage
-    pixels.rs     Pixels enum (runtime depth) + dispatch!/map_pixels! macros
+    pixels.rs     Pixels enum (runtime depth) + dispatch!/map_pixels! macros, Changes (upload tracking)
     layer.rs      Layer, per-layer pixel patches (region / full; object changes)
     object.rs     shape and text layers: the object and its rendering
-    accel.rs      hook for accelerators (GPU convolution / resize), CPU fallback
+    accel.rs      hook for accelerators (GPU convolution / resize / proxies), CPU fallback
     document.rs   layer stack, groups, structural snapshots, global undo timeline
     composite.rs  CPU compositor (LayerView list → f32 buffer)
     command.rs    Command enum: the single entry point for edits
     ops/          filters (incl. filter-layer settings), convolve, transform (layer /
                   image / selection scopes via one piece planner), paint, fill,
-                  outline, edges, layout, text, stitch (photo stitching; the
-                  OpenCV part is stitch_cv.rs, behind the `stitch` feature)
+                  outline, edges, layout, text, proxy (small copies of layers),
+                  stitch (photo stitching; the OpenCV part is stitch_cv.rs,
+                  behind the `stitch` feature)
     io.rs         load/save via `image` + a PFM reader/writer
     io/psd.rs     PSD projects (ag-psd, raw 16/32-bit channel coding)
     io/raw.rs     headerless raw pixel decoding
     io/heif.rs    HEIC/HEIF through libheif;  io/jxl.rs  JPEG XL
+  imged-gpu/    wgpu without a window: GPU context (from a device or headless)
+    lib.rs        Gpu, proxies and their readback, the accelerator
+    store.rs      layer textures (change-tracked uploads), proxies (proxy.wgsl, compute)
+    filters.rs, filters.wgsl   compute-shader convolution and resize
   imged/        egui/eframe GUI (wgpu backend)
     app.rs        layout, input routing, action dispatch
     magick.rs     "Edit with ImageMagick" window and runner
     persist.rs    remembered settings (~/.local/share/imged/settings.json)
     actions.rs    Action enum, Chord, KeyResolver trait, default Keymap
     renderer.rs   CanvasRenderer trait, CpuTiledRenderer (512 px tiles, dirty rects)
-    renderer_gpu.rs, gpu.wgsl   GpuRenderer: layers as wgpu textures, composited in a shader
-    gpu_filters.rs, gpu_filters.wgsl   compute-shader convolution and resize (imged_core::accel)
+    renderer_gpu.rs, gpu.wgsl   GpuRenderer: composites the layer textures in a shader;
+                  live previews and thumbnails drawn on the GPU
     tools/        Tool trait + one module per tool; LivePaint previews
     ui/           color, layers, filters panels, dialogs, widgets (painted icons),
                   ants (marching-ants selection outline)
@@ -417,6 +501,9 @@ layer pixels and history patches are `Arc`-shared (copy-on-write).
   `io::load`, `composite::flatten` and `io::save` cover input and output. A
   CLI only needs to parse arguments into `Command` values, for example:
 
+  For the GPU, it calls `imged_gpu::Gpu::headless()` and `register()`
+  first; everything then works the same, with the CPU code as fallback.
+
   ```rust
   let mut doc = Document::from_pixels(io::load(path)?.pixels, "in");
   Command::Filter(Filter::AutoLevels, Scope::Image).execute(&mut doc, &mut ExecContext::default())?;
@@ -431,9 +518,10 @@ layer pixels and history patches are `Arc`-shared (copy-on-write).
   first.
 
 * **GPU acceleration.** The canvas is composited on the GPU (see *GPU
-  rendering*), and convolution and resizing run there (see *GPU filters*).
-  More operations can be added to the `imged_core::accel::Accelerator`
-  trait the same way; each keeps its CPU version as the fallback.
+  rendering*), and convolution, resizing and proxies run there (see *GPU
+  filters* and *The imged-gpu crate*). More operations can be added to the
+  `imged_core::accel::Accelerator` trait in `imged-gpu` the same way; each
+  keeps its CPU version as the fallback.
 
 * **Clipboard.** Text boxes use egui's clipboard support (Ctrl+C/X/V, plus the
   PRIMARY selection on Linux: select to copy, middle-click to paste).
@@ -453,9 +541,12 @@ layer pixels and history patches are `Arc`-shared (copy-on-write).
   and 32-bit layer channels itself.
 * Painting tools don't clip to the selection yet; the selection is used by
   filters, transforms, cutting/copying and cropping.
-* Thumbnails refresh about three times a second during edits.
-* Besides displaying the canvas, only convolution and resizing run on the
-  GPU; other edits and exports run on the CPU.
+* Thumbnails show the layer as of the last finished operation.
+* A transform preview of the whole image (Apply to: Image) shows the layers
+  turning inside the current canvas; the canvas grows when you apply.
+* Besides displaying the canvas, live previews and thumbnails, only
+  convolution and resizing run on the GPU; applying other edits and
+  exporting run on the CPU.
 * Images bigger than the GPU's buffer limits are filtered on the CPU.
 * Canvases or layers larger than the GPU's texture limit (usually 8192 or
   16384 px) are displayed with the CPU renderer.

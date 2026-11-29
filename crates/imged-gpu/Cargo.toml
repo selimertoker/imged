@@ -1,0 +1,15 @@
+[package]
+name = "imged-gpu"
+description = "GPU side of imged (wgpu): layer textures, proxies and compute filters, behind imged-core's accelerator hook. No GUI dependencies."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+imged-core = { path = "../imged-core", default-features = false }
+# Same major version as eframe's, so the GUI can hand over its device.
+wgpu = "30"
+# Casting pixel data and shader parameters to bytes.
+bytemuck = { version = "1", features = ["derive"] }
+# Waiting for a device without a window (headless / CLI).
+pollster = "0.4"

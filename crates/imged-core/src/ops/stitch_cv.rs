@@ -314,7 +314,7 @@ fn guided(h: &Homography, fa: &Features, fb: &Features, grid: &PointGrid, idx: &
     idx.par_iter()
         .filter_map(|&i| {
             let p = fb.pts[i];
-            let (x, y) = h.apply(p[0] as f64, p[1] as f64)?;
+            let (x, y) = h.project(p[0] as f64, p[1] as f64)?;
             let mut cand = Vec::new();
             grid.near(&fa.pts, [x as f32, y as f32], tol, &mut cand);
             let db = &fb.desc[i * 128..i * 128 + 128];
@@ -489,7 +489,7 @@ pub(super) fn align(
     let res: Vec<[f32; 2]> = pairs
         .iter()
         .map(|&(i, j)| {
-            let p = h.apply(fb.pts[i][0] as f64, fb.pts[i][1] as f64).unwrap_or((f64::NAN, f64::NAN));
+            let p = h.project(fb.pts[i][0] as f64, fb.pts[i][1] as f64).unwrap_or((f64::NAN, f64::NAN));
             [fa.pts[j][0] - p.0 as f32, fa.pts[j][1] - p.1 as f32]
         })
         .collect();

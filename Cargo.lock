@@ -1456,6 +1456,7 @@ dependencies = [
  "clipboard-rs",
  "eframe",
  "imged-core",
+ "imged-gpu",
  "pollster 0.4.0",
  "rfd",
  "serde",
@@ -1480,6 +1481,16 @@ dependencies = [
  "serde_json",
  "zune-core",
  "zune-jpegxl",
+]
+
+[[package]]
+name = "imged-gpu"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "imged-core",
+ "pollster 0.4.0",
+ "wgpu",
 ]
 
 [[package]]

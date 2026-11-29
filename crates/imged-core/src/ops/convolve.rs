@@ -78,18 +78,19 @@ impl Kernel {
         Kernel::from_weights(row.len(), w)
     }
 
-    /// Low-pass row: a Hann-windowed sinc with its cutoff at half the
-    /// Nyquist frequency (a quarter cycle per pixel), scaled so the center
-    /// is 100 and rounded, so the kernel text stays readable.
+    /// Low-pass row: the sinc function `sin(2π·fc·n) / (2π·fc·n)` with the
+    /// cutoff `fc` at 1/size cycles per pixel, so its main lobe just spans
+    /// the kernel: every tap is used (none falls on a zero of the sinc), and
+    /// a bigger kernel is a lower cutoff. Scaled so the center is 100 and
+    /// rounded, so the kernel text stays readable.
     fn low_pass_row(size: usize) -> Vec<f32> {
         let r = (size / 2) as f32;
-        let fc = 0.25f32;
+        let fc = 1.0 / size as f32;
         (0..size)
             .map(|i| {
-                let n = i as f32 - r;
-                let sinc = if n == 0.0 { 1.0 } else { (std::f32::consts::PI * 2.0 * fc * n).sin() / (std::f32::consts::PI * 2.0 * fc * n) };
-                let window = 0.5 * (1.0 + (std::f32::consts::PI * n / (r + 1.0)).cos());
-                (100.0 * sinc * window).round()
+                let x = 2.0 * std::f32::consts::PI * fc * (i as f32 - r);
+                let sinc = if x == 0.0 { 1.0 } else { x.sin() / x };
+                (100.0 * sinc).round().max(1.0)
             })
             .collect()
     }
@@ -267,6 +268,14 @@ mod tests {
             assert!((high[c] - 0.5).abs() < 1e-4, "{high:?}");
         }
         assert_eq!(get("Box blur").weights, vec![1.0; 49]);
+        // The low pass uses its whole size: no zero taps, and a 5×5 is not a
+        // padded 3×3.
+        for size in [3, 5, 7, 9] {
+            let row = Kernel::low_pass_row(size);
+            assert!(row.iter().all(|w| *w > 0.0), "{size}: {row:?}");
+            assert!(row.windows(2).take(size / 2).all(|p| p[0] < p[1]), "{size}: {row:?}");
+        }
+        assert_eq!(Kernel::low_pass_row(5), vec![23.0, 76.0, 100.0, 76.0, 23.0]);
     }
 
     #[test]

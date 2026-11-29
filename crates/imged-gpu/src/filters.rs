@@ -1,6 +1,5 @@
-//! GPU accelerator for imged-core (see `imged_core::accel`): convolution
-//! and resizing as compute shaders (gpu_filters.wgsl), on the window's wgpu
-//! device.
+//! Convolution and resizing as compute shaders (filters.wgsl), for
+//! imged-core's accelerator hook (see `imged_core::accel` and [`crate::Accel`]).
 //!
 //! The pixels are sent in their own depth (8-bit images as 4 bytes per
 //! pixel) and come back the same way, so the copies stay as small as the
@@ -9,8 +8,7 @@
 
 use std::sync::Mutex;
 
-use eframe::egui_wgpu::{self, wgpu};
-use imged_core::accel::{Accelerator, AxisWeights, ImageData, ImageOut};
+use imged_core::accel::{AxisWeights, ImageData, ImageOut};
 use imged_core::ops::convolve::{EdgeMode, Kernel};
 
 #[repr(C)]
@@ -30,7 +28,7 @@ struct Uniforms {
     v_wts: u32,
 }
 
-pub struct GpuFilters {
+pub struct Filters {
     device: wgpu::Device,
     queue: wgpu::Queue,
     layout: wgpu::BindGroupLayout,
@@ -38,16 +36,8 @@ pub struct GpuFilters {
     resize_rows: wgpu::ComputePipeline,
     resize_cols: wgpu::ComputePipeline,
     limits: wgpu::Limits,
-    adapter: String,
     /// One operation at a time (they share the queue and wait for it).
     lock: Mutex<()>,
-}
-
-/// Registers the GPU accelerator when the device can run compute shaders.
-pub fn register(rs: &egui_wgpu::RenderState) {
-    if let Some(g) = GpuFilters::new(&rs.adapter, &rs.device, &rs.queue) {
-        imged_core::accel::register(Box::new(g));
-    }
 }
 
 fn entry(binding: u32, ty: wgpu::BufferBindingType) -> wgpu::BindGroupLayoutEntry {
@@ -80,7 +70,8 @@ fn output(depth: u32, bytes: &[u8]) -> ImageOut {
     }
 }
 
-impl GpuFilters {
+impl Filters {
+    /// `None` when the device can't run the compute shaders.
     pub fn new(adapter: &wgpu::Adapter, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
         let limits = device.limits();
         let caps = adapter.get_downlevel_capabilities();
@@ -92,7 +83,7 @@ impl GpuFilters {
         }
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("imged filters"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("gpu_filters.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(include_str!("filters.wgsl").into()),
         });
         use wgpu::BufferBindingType as B;
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -121,14 +112,12 @@ impl GpuFilters {
                 cache: None,
             })
         };
-        let info = adapter.get_info();
-        Some(GpuFilters {
+        Some(Filters {
             convolve: pipe("convolve"),
             resize_rows: pipe("resize_rows"),
             resize_cols: pipe("resize_cols"),
             layout,
             limits,
-            adapter: format!("{} ({:?})", info.name, info.backend),
             device: device.clone(),
             queue: queue.clone(),
             lock: Mutex::new(()),
@@ -220,12 +209,9 @@ impl GpuFilters {
     }
 }
 
-impl Accelerator for GpuFilters {
-    fn name(&self) -> String {
-        format!("GPU: {}", self.adapter)
-    }
-
-    fn convolve(&self, w: u32, h: u32, src: ImageData, k: &Kernel) -> Option<ImageOut> {
+impl Filters {
+    /// See `imged_core::accel::Accelerator::convolve`.
+    pub fn convolve(&self, w: u32, h: u32, src: ImageData, k: &Kernel) -> Option<ImageOut> {
         let (depth, bytes) = upload_words(&src);
         let r = (k.size / 2) as i32;
         let taps: Vec<f32> = (0..k.size * k.size)
@@ -252,7 +238,8 @@ impl Accelerator for GpuFilters {
         Some(output(depth, &data))
     }
 
-    fn resize(&self, w: u32, h: u32, src: ImageData, horiz: &AxisWeights, vert: &AxisWeights) -> Option<ImageOut> {
+    /// See `imged_core::accel::Accelerator::resize`.
+    pub fn resize(&self, w: u32, h: u32, src: ImageData, horiz: &AxisWeights, vert: &AxisWeights) -> Option<ImageOut> {
         let (depth, bytes) = upload_words(&src);
         let (nw, nh) = (horiz.starts.len() as u32, vert.starts.len() as u32);
         let mut idx = Vec::with_capacity((nw + nh) as usize * 2 + 2);
@@ -283,12 +270,8 @@ mod tests {
     use imged_core::ops::transform::{resize_cpu, ResizeFilter};
     use imged_core::{Buffer, Channel};
 
-    fn gpu() -> Option<GpuFilters> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
-        let desc = wgpu::DeviceDescriptor { required_limits: adapter.limits(), ..Default::default() };
-        let (device, queue) = pollster::block_on(adapter.request_device(&desc)).ok()?;
-        GpuFilters::new(&adapter, &device, &queue)
+    fn gpu() -> Option<std::sync::Arc<crate::Gpu>> {
+        crate::Gpu::headless().filter(|g| g.has_filters())
     }
 
     fn image<T: Channel>(w: u32, h: u32) -> Buffer<T> {
@@ -303,7 +286,7 @@ mod tests {
         a.data.iter().zip(&b.data).map(|(x, y)| (x.to_f32() - y.to_f32()).abs()).fold(0.0, f32::max)
     }
 
-    fn check<T: Channel>(g: &GpuFilters, tol: f32) {
+    fn check<T: Channel>(g: &Filters, tol: f32) {
         let src = image::<T>(53, 37);
         for (name, mut k) in Kernel::presets(5) {
             for edge in [EdgeMode::Clamp, EdgeMode::Transparent, EdgeMode::Wrap] {
@@ -343,6 +326,7 @@ mod tests {
     #[ignore]
     fn bench_filters() {
         let Some(g) = gpu() else { return };
+        let g = g.filters.as_ref().unwrap();
         let src = image::<u8>(4000, 3000);
         let k = Kernel::presets(9).into_iter().find(|(n, _)| n.starts_with("Gaussian")).unwrap().1;
         let t = std::time::Instant::now();
@@ -367,9 +351,10 @@ mod tests {
             eprintln!("no compute-capable adapter; skipped");
             return;
         };
+        let g = g.filters.as_ref().unwrap();
         // One 8-bit level (rounding at a .5 boundary); float rounding otherwise.
-        check::<u8>(&g, 1.0 / 255.0 + 1e-6);
-        check::<u16>(&g, 2.0 / 65535.0);
-        check::<f32>(&g, 1e-4);
+        check::<u8>(g, 1.0 / 255.0 + 1e-6);
+        check::<u16>(g, 2.0 / 65535.0);
+        check::<f32>(g, 1e-4);
     }
 }

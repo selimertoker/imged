@@ -63,6 +63,8 @@ pub struct ImgedApp {
     renderer: Box<dyn CanvasRenderer>,
     /// The wgpu device, when eframe runs on wgpu (for the GPU renderer).
     gpu_state: Option<eframe::egui_wgpu::RenderState>,
+    /// The GPU side (layer textures, proxies, filters) on the window's device.
+    gpu: Option<std::sync::Arc<imged_gpu::Gpu>>,
     /// View → "GPU rendering" (remembered).
     use_gpu: bool,
     /// View → "GPU filters" (remembered): convolution and resizing on the GPU.
@@ -100,6 +102,8 @@ pub struct ImgedApp {
     /// `content_token` at the last save/open (None: never saved).
     saved_token: Option<u64>,
     autosave: AutoSaver,
+    /// Document memory for the status bar: (revision, bytes).
+    memory: (u64, u64),
     /// What the settings file holds now.
     prefs: crate::persist::Prefs,
     prefs_checked: Option<std::time::Instant>,
@@ -123,7 +127,12 @@ impl ImgedApp {
             last_canvas_rect: egui::Rect::NOTHING,
             last_doc_size: (0, 0),
             renderer: Box::new(CpuTiledRenderer::default()),
-            gpu_state: cc.wgpu_render_state.clone().inspect(crate::gpu_filters::register),
+            gpu_state: cc.wgpu_render_state.clone(),
+            gpu: cc.wgpu_render_state.as_ref().map(|rs| {
+                let gpu = imged_gpu::Gpu::new(&rs.adapter, &rs.device, &rs.queue);
+                gpu.register();
+                gpu
+            }),
             use_gpu: std::env::var("IMGED_RENDERER").map_or(true, |v| !v.eq_ignore_ascii_case("cpu")),
             renderer_is_gpu: false,
             gpu_filters: true,
@@ -152,6 +161,7 @@ impl ImgedApp {
             project_path: None,
             saved_token: None,
             autosave: AutoSaver::default(),
+            memory: (u64::MAX, 0),
             prefs: crate::persist::Prefs::default(),
             prefs_checked: None,
         };
@@ -209,8 +219,8 @@ impl ImgedApp {
         if want == self.renderer_is_gpu {
             return;
         }
-        self.renderer = match (&self.gpu_state, want) {
-            (Some(rs), true) => Box::new(crate::renderer_gpu::GpuRenderer::new(rs)),
+        self.renderer = match (&self.gpu_state, &self.gpu, want) {
+            (Some(rs), Some(gpu), true) => Box::new(crate::renderer_gpu::GpuRenderer::new(rs, gpu.clone())),
             _ => Box::new(CpuTiledRenderer::default()),
         };
         self.renderer_is_gpu = want;
@@ -1025,10 +1035,13 @@ impl ImgedApp {
         self.color_panel.ui(ui, &mut self.colors, self.hover_color);
         ui.separator();
         section_header(ui, "LAYERS");
-        self.layers_panel.ui(ui, &mut self.doc, &mut self.pending);
+        self.layers_panel.ui(ui, &mut self.doc, self.renderer.thumbnails(), &mut self.pending);
     }
 
     fn status_bar(&mut self, ui: &mut Ui) {
+        if self.memory.0 != self.doc.revision() {
+            self.memory = (self.doc.revision(), self.doc.memory_bytes() as u64);
+        }
         ui.horizontal(|ui| {
             if let Some((msg, err, t)) = &self.status.message {
                 let age = t.elapsed().as_secs_f32();
@@ -1059,13 +1072,23 @@ impl ImgedApp {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.monospace(format!("{:.0}%", self.view.zoom * 100.0));
                 ui.separator();
+                let mb = |b: u64| b as f64 / 1_048_576.0;
+                let gpu = self.renderer.gpu_memory();
+                let memory = match gpu {
+                    Some(g) => format!("RAM {:.0} MB · GPU {:.0} MB", mb(self.memory.1), mb(g)),
+                    None => format!("RAM {:.0} MB", mb(self.memory.1)),
+                };
+                ui.monospace(memory).on_hover_text(
+                    "RAM: the image, its previews and undo history (shared pixels counted once).\n\
+                     GPU: layer textures (hidden layers too), the canvas and thumbnails.",
+                );
+                ui.separator();
                 ui.monospace(format!(
-                    "{}×{} · {} layer{} · {:.1} MB",
+                    "{}×{} · {} layer{}",
                     self.doc.width,
                     self.doc.height,
                     self.doc.layers.len(),
                     if self.doc.layers.len() == 1 { "" } else { "s" },
-                    self.doc.pixel_bytes() as f64 / 1_048_576.0
                 ));
                 ui.separator();
                 ui.checkbox(&mut self.display.srgb_encode, "sRGB")

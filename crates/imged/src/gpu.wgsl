@@ -6,6 +6,11 @@
 // filtered version into the other of two canvas textures. The display pass
 // applies the view exposure / sRGB encoding and writes premultiplied 8-bit
 // values, exactly like the CPU renderer's Color32 tiles.
+//
+// Live previews (imged_core::ops::transform::LiveEffect) are drawn from
+// the layer textures: `fs_fx` adjusts a layer (or cuts the selection out of
+// it), `fs_warp` maps it through a homography. Thumbnails draw layer
+// proxies (`fs_small`; proxies come from imged-gpu).
 
 struct Params {
     // x, y, w, h of the layer (canvas pixels)
@@ -18,11 +23,23 @@ struct Params {
     adj1: vec4<f32>,
     // levels low, high, swap channel a, swap channel b
     extra: vec4<f32>,
+    // Rows of the inverse homography (canvas -> canvas) of a warp.
+    inv0: vec4<f32>,
+    inv1: vec4<f32>,
+    inv2: vec4<f32>,
+    // x, y, w, h of the warped layer (canvas pixels)
+    src: vec4<f32>,
+    // x, y, w, h of the selection mask (canvas pixels)
+    mask_rect: vec4<f32>,
+    // fs_fx: mode (0 adjust, 1 cut out the selection), mask on, -, clamp to 0..1
+    // fs_warp: -, mask on, bilinear
+    fx: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> P: Params;
 @group(1) @binding(0) var layer_tex: texture_2d<f32>;
 @group(2) @binding(0) var acc_tex: texture_2d<f32>;
+@group(2) @binding(1) var mask_tex: texture_2d<f32>;
 @group(3) @binding(0) var mip_src: texture_2d<f32>;
 @group(3) @binding(1) var mip_sampler: sampler;
 
@@ -213,4 +230,98 @@ fn fs_mip(v: VOut) -> @location(0) vec4<f32> {
     let dims = vec2<f32>(textureDimensions(mip_src));
     let uv = (floor(v.pos.xy) * 2.0 + vec2<f32>(1.0)) / dims;
     return textureSampleLevel(mip_src, mip_sampler, uv, 0.0);
+}
+
+// ----- live previews -------------------------------------------------------
+
+// Selection coverage at a canvas pixel (1 without a selection).
+fn mask_at(p: vec2<i32>) -> f32 {
+    if P.fx.y < 0.5 {
+        return 1.0;
+    }
+    let q = p - vec2<i32>(P.mask_rect.xy);
+    if !inside(q, vec2<i32>(P.mask_rect.zw)) {
+        return 0.0;
+    }
+    return textureLoad(mask_tex, q, 0).r;
+}
+
+// A layer adjusted (blended in by the selection), or with the selection cut out.
+@fragment
+fn fs_fx(v: VOut) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(floor(v.pos.xy));
+    let lp = p - vec2<i32>(P.rect.xy);
+    if !inside(lp, vec2<i32>(textureDimensions(layer_tex))) {
+        discard;
+    }
+    var s = textureLoad(layer_tex, lp, 0);
+    let m = mask_at(p);
+    if P.fx.x < 0.5 {
+        if m > 0.0 {
+            var f = apply_filter(s);
+            if P.fx.w > 0.5 {
+                f = clamp(f, vec4<f32>(0.0), vec4<f32>(1.0));
+            }
+            s = s + (f - s) * m;
+        }
+    } else {
+        s.a = s.a * (1.0 - m);
+    }
+    let a = clamp(s.a * P.canvas.z, 0.0, 1.0);
+    if a <= 0.0 {
+        discard;
+    }
+    return vec4<f32>(s.rgb * a, a);
+}
+
+// Premultiplied layer texel (times the selection), transparent outside.
+fn texel_pm(i: vec2<i32>) -> vec4<f32> {
+    if !inside(i, vec2<i32>(textureDimensions(layer_tex))) {
+        return vec4<f32>(0.0);
+    }
+    let s = textureLoad(layer_tex, i, 0);
+    let a = s.a * mask_at(i + vec2<i32>(P.src.xy));
+    return vec4<f32>(s.rgb * a, a);
+}
+
+// imged_core::ops::transform::warp_inverse with Buffer::sample_bilinear /
+// sample_nearest: each output pixel center maps back into the layer.
+@fragment
+fn fs_warp(v: VOut) -> @location(0) vec4<f32> {
+    let h = vec3<f32>(v.pos.xy, 1.0);
+    let w = dot(P.inv2.xyz, h);
+    if abs(w) < 1e-12 {
+        discard;
+    }
+    let lp = vec2<f32>(dot(P.inv0.xyz, h), dot(P.inv1.xyz, h)) / w - P.src.xy;
+    var o: vec4<f32>;
+    if P.fx.z > 0.5 {
+        let f = lp - vec2<f32>(0.5);
+        let f0 = floor(f);
+        let t = f - f0;
+        let i = vec2<i32>(f0);
+        let top = mix(texel_pm(i), texel_pm(i + vec2<i32>(1, 0)), t.x);
+        let bot = mix(texel_pm(i + vec2<i32>(0, 1)), texel_pm(i + vec2<i32>(1, 1)), t.x);
+        o = mix(top, bot, t.y);
+    } else {
+        o = texel_pm(vec2<i32>(floor(lp)));
+    }
+    o = o * clamp(P.canvas.z, 0.0, 1.0);
+    if o.a <= 0.0 {
+        discard;
+    }
+    return o;
+}
+
+// ----- thumbnails ------------------------------------------------------------
+
+// A proxy (straight alpha, any depth) stretched over `rect`, nearest
+// pixel, premultiplied for drawing.
+@fragment
+fn fs_small(v: VOut) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(textureDimensions(layer_tex));
+    let uv = (v.pos.xy - P.rect.xy) / P.rect.zw;
+    let i = clamp(vec2<i32>(floor(uv * vec2<f32>(dims))), vec2<i32>(0), dims - vec2<i32>(1));
+    let s = textureLoad(layer_tex, i, 0);
+    return vec4<f32>(s.rgb * s.a, s.a);
 }

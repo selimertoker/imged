@@ -58,6 +58,7 @@ pub fn open_extensions() -> Vec<&'static str> {
     v
 }
 
+#[cfg_attr(not(feature = "heif"), allow(dead_code))]
 fn is_heif(ext: &str) -> bool {
     cfg!(feature = "heif") && matches!(ext, "heic" | "heif" | "hif")
 }
