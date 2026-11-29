@@ -1,5 +1,10 @@
 // Proxies (see store.rs): a layer halved level by level, like mipmap
-// levels, in premultiplied alpha. Matches imged_core::ops::proxy::proxy_cpu.
+// levels, in premultiplied alpha and full float precision (cs_down into
+// rgba32float levels); the last level is then written back in straight
+// alpha in the proxy's own format (cs_final). Matches
+// imged_core::ops::proxy::proxy_cpu.
+//
+// FORMAT and CLAMP are filled in per target format by store.rs.
 
 struct Down {
     // premultiply the source (first level), factor (2 halves, 1 copies)
@@ -8,22 +13,16 @@ struct Down {
 
 @group(0) @binding(0) var<uniform> D: Down;
 @group(1) @binding(0) var src: texture_2d<f32>;
-
-struct VOut {
-    @builtin(position) pos: vec4<f32>,
-};
-
-// One triangle covering the target.
-@vertex
-fn vs_full(@builtin(vertex_index) i: u32) -> VOut {
-    let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
-    return VOut(vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0));
-}
+@group(1) @binding(1) var dst: texture_storage_2d<FORMAT, write>;
 
 // The average of each factor x factor block (only the pixels inside).
-@fragment
-fn fs_down(v: VOut) -> @location(0) vec4<f32> {
-    let q = vec2<i32>(floor(v.pos.xy));
+@compute @workgroup_size(8, 8)
+fn cs_down(@builtin(global_invocation_id) g: vec3<u32>) {
+    let size = textureDimensions(dst);
+    if g.x >= size.x || g.y >= size.y {
+        return;
+    }
+    let q = vec2<i32>(g.xy);
     let f = i32(D.fx.y);
     let dims = vec2<i32>(textureDimensions(src));
     var acc = vec4<f32>(0.0);
@@ -41,8 +40,23 @@ fn fs_down(v: VOut) -> @location(0) vec4<f32> {
             }
         }
     }
-    if n == 0.0 {
-        return vec4<f32>(0.0);
+    if n > 0.0 {
+        acc = acc / n;
     }
-    return acc / n;
+    textureStore(dst, q, acc);
+}
+
+// The last level back to straight alpha (transparent pixels become zero).
+@compute @workgroup_size(8, 8)
+fn cs_final(@builtin(global_invocation_id) g: vec3<u32>) {
+    let size = textureDimensions(dst);
+    if g.x >= size.x || g.y >= size.y {
+        return;
+    }
+    let p = textureLoad(src, vec2<i32>(g.xy), 0);
+    var o = vec4<f32>(0.0);
+    if p.a > 1e-8 {
+        o = vec4<f32>(p.rgb / p.a, p.a);
+    }
+    textureStore(dst, vec2<i32>(g.xy), CLAMP);
 }

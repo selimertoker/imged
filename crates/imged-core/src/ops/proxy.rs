@@ -7,10 +7,14 @@
 //! `factor`×`factor` layer pixels (fewer at the right and bottom edges when
 //! a side isn't a multiple of `factor`), so positions map back exactly.
 //!
+//! The averaging is done in floats; the proxy then has the layer's depth
+//! (8-bit, 16-bit or float), straight alpha.
+//!
 //! [`proxy`] asks the accelerator first (the GPU keeps the layer there and
 //! halves it in a shader) and falls back to [`proxy_cpu`], which computes
-//! the same thing. The GPU's levels are half floats, so results may differ
-//! by about 1/1000.
+//! the same thing. Results may differ by one 8-bit or 16-bit level of
+//! rounding; the GPU keeps proxies of float layers as half floats, which
+//! differ by about 1/1000.
 
 use std::sync::Arc;
 
@@ -22,7 +26,7 @@ use crate::{dispatch, Buffer};
 /// A layer at reduced size.
 #[derive(Clone, Debug)]
 pub struct Proxy {
-    /// The pixels: `F32`, straight alpha.
+    /// The pixels, in the layer's depth, straight alpha.
     pub pixels: Pixels,
     /// How many layer pixels one proxy pixel covers along each axis (a
     /// power of two; 1 when the layer is already small enough).
@@ -76,8 +80,13 @@ pub fn proxy_cpu(px: &Pixels, max_side: u32) -> Proxy {
         h = h.div_ceil(2);
         f /= 2;
     }
-    let data = level.iter().flat_map(|p| unpremultiply(*p)).collect();
-    Proxy { pixels: Pixels::F32(Buffer { width: w, height: h, data }), factor }
+    let pixels = dispatch!(px, b => finish(b, w, h, &level));
+    Proxy { pixels, factor }
+}
+
+/// The last level, straight alpha, in the depth of `like`.
+fn finish<T: crate::Channel>(_like: &Buffer<T>, w: u32, h: u32, level: &[[f32; 4]]) -> Pixels {
+    Pixels::from_buffer(Buffer::<T>::from_fn(w, h, |x, y| unpremultiply(level[(y * w + x) as usize])))
 }
 
 fn premultiply(p: [f32; 4]) -> [f32; 4] {
@@ -150,13 +159,14 @@ mod tests {
             1 => [0.0, 1.0, 0.0, 0.0],
             _ => [0.0, 0.0, 1.0, 1.0],
         });
-        let p = proxy_cpu(&Pixels::U8(b), 2);
+        let p = proxy_cpu(&Pixels::U8(b.clone()), 2);
         assert_eq!(p.factor, 2);
-        let Pixels::F32(out) = &p.pixels else { panic!() };
+        let Pixels::U8(out) = &p.pixels else { panic!("8-bit proxy of an 8-bit layer") };
         assert_eq!((out.width, out.height), (2, 1));
         // Red half covered (the transparent pixel adds no color), then the
         // edge pixel alone.
-        assert_eq!(out.get(0, 0), [1.0, 0.0, 0.0, 0.5]);
-        assert_eq!(out.get(1, 0), [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(&out.data, &[255, 0, 0, 128, 0, 0, 255, 255]);
+        let p = proxy_cpu(&Pixels::F32(b.convert::<f32>()), 2);
+        assert_eq!(p.pixels.get(0, 0), [1.0, 0.0, 0.0, 0.5]);
     }
 }

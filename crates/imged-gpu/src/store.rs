@@ -4,32 +4,50 @@
 //!
 //! Textures are keyed by their pixel buffer (`Arc<Pixels>`). Edits upload
 //! only what changed ([`Changes`]); a buffer that moved or was copied (copy
-//! on write) reuses or duplicates the old texture on the GPU. 8-bit layers
-//! are `Rgba8Unorm` (exact); 16-bit and float layers are `Rgba32Float`, full
-//! precision. Proxies (small copies) are `Rgba16Float`, premultiplied.
+//! on write) reuses or duplicates the old texture on the GPU.
+//!
+//! Textures have the layer's own depth: 8-bit layers are `Rgba8Unorm`,
+//! 16-bit layers `Rgba16Unorm` and float layers `Rgba32Float`. Proxies
+//! (small copies, straight alpha) are `Rgba8Unorm`, `Rgba16Unorm` and
+//! `Rgba16Float` (half floats) respectively.
+//!
+//! Proxies are computed by compute shaders, with full-precision float
+//! levels. Devices without compute shaders get proxies made on the CPU
+//! (the same computation) and uploaded.
+//!
+//! `Rgba16Unorm` needs wgpu's `TEXTURE_FORMAT_16BIT_NORM` feature (Vulkan,
+//! Metal, DX12 and desktop OpenGL have it; request it when creating the
+//! device, see [`crate::wanted_features`]). Without it, 16-bit layers and
+//! their proxies use `Rgba32Float`, which holds every 16-bit value exactly.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
 use imged_core::ops::proxy::proxy_size;
 use imged_core::pixels::Changes;
-use imged_core::{Pixels, Rect};
+use imged_core::{Buffer, Depth, Pixels, Rect};
 
 /// The texture key of a pixel buffer.
 pub fn key_of(px: &Arc<Pixels>) -> usize {
     Arc::as_ptr(px) as usize
 }
 
-/// The texture format for a layer's pixels.
-pub fn format_of(px: &Pixels) -> wgpu::TextureFormat {
-    match px {
-        Pixels::U8(_) => wgpu::TextureFormat::Rgba8Unorm,
-        _ => wgpu::TextureFormat::Rgba32Float,
-    }
+/// The intermediate proxy levels (premultiplied, full precision).
+const LEVEL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
+
+/// The compute pipelines that make proxies.
+struct ProxyPipes {
+    /// `cs_down` parameters: premultiply and halve, premultiply and copy, halve.
+    params: [wgpu::BindGroup; 3],
+    /// Halving into a float level: pipeline, layout of (source, target).
+    down: (wgpu::ComputePipeline, wgpu::BindGroupLayout),
+    /// Back to straight alpha, per proxy format.
+    finals: HashMap<wgpu::TextureFormat, (wgpu::ComputePipeline, wgpu::BindGroupLayout)>,
 }
 
-/// Proxy texture format: half floats, premultiplied.
-pub const PROXY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+fn bytes_per_pixel(f: wgpu::TextureFormat) -> u64 {
+    f.block_copy_size(None).unwrap_or(16) as u64
+}
 
 /// A layer (or preview) on the GPU, straight alpha.
 pub struct LayerTex {
@@ -39,24 +57,29 @@ pub struct LayerTex {
     pub bind: wgpu::BindGroup,
     pub size: (u32, u32),
     pub format: wgpu::TextureFormat,
+    /// The layer's depth.
+    pub depth: Depth,
     /// Proxies made from it since it last changed.
     proxies: Vec<GpuProxy>,
 }
 
 impl LayerTex {
     fn bytes(&self) -> u64 {
-        let px = if self.format == wgpu::TextureFormat::Rgba8Unorm { 4 } else { 16 };
-        self.size.0 as u64 * self.size.1 as u64 * px + self.proxies.iter().map(GpuProxy::bytes).sum::<u64>()
+        self.size.0 as u64 * self.size.1 as u64 * bytes_per_pixel(self.format) + self.proxies.iter().map(GpuProxy::bytes).sum::<u64>()
     }
 }
 
-/// A proxy on the GPU (see [`imged_core::ops::proxy`]): premultiplied
-/// [`PROXY_FORMAT`]. Bring it to the CPU with [`crate::Gpu::read_proxy`].
+/// A proxy on the GPU (see [`imged_core::ops::proxy`]), straight alpha, in
+/// [`Store::proxy_format`] for the layer's depth. Bring it to the CPU with
+/// [`crate::Gpu::read_proxy`].
 #[derive(Clone)]
 pub struct GpuProxy {
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
     pub size: (u32, u32),
+    pub format: wgpu::TextureFormat,
+    /// The layer's depth (the depth it comes back to the CPU in).
+    pub depth: Depth,
     /// Layer pixels per proxy pixel along each axis.
     pub factor: u32,
     max_side: u32,
@@ -64,7 +87,7 @@ pub struct GpuProxy {
 
 impl GpuProxy {
     pub fn bytes(&self) -> u64 {
-        self.size.0 as u64 * self.size.1 as u64 * 8
+        self.size.0 as u64 * self.size.1 as u64 * bytes_per_pixel(self.format)
     }
 }
 
@@ -72,9 +95,10 @@ pub struct Store {
     device: wgpu::Device,
     queue: wgpu::Queue,
     layout: wgpu::BindGroupLayout,
-    down: wgpu::RenderPipeline,
-    /// `fs_down` parameters: premultiply and halve, premultiply and copy, halve.
-    down_params: [wgpu::BindGroup; 3],
+    /// `None` without compute shaders (proxies are made on the CPU).
+    proxy: Option<ProxyPipes>,
+    /// `Rgba16Unorm` textures are available.
+    norm16: bool,
     max_dim: u32,
     layers: HashMap<usize, LayerTex>,
     /// Pixels uploaded so far (to check that edits upload only changes).
@@ -82,7 +106,10 @@ pub struct Store {
 }
 
 impl Store {
-    pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Store {
+    /// `compute`: the device runs compute shaders; `storage16`: they can
+    /// write `Rgba16Unorm` textures.
+    pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue, compute: bool, storage16: bool) -> Store {
+        let norm16 = device.features().contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM);
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("imged layer texture"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -97,61 +124,14 @@ impl Store {
                 count: None,
             }],
         });
-        let params_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("imged proxy params"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-                count: None,
-            }],
-        });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("imged proxy"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("proxy.wgsl").into()),
-        });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("imged proxy"),
-            bind_group_layouts: &[Some(&params_layout), Some(&layout)],
-            immediate_size: 0,
-        });
-        let down = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("imged proxy level"),
-            layout: Some(&pl),
-            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_full"), compilation_options: Default::default(), buffers: &[] },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_down"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format: PROXY_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-        let param = |premultiply: f32, factor: f32| {
-            let buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("imged proxy params"),
-                size: 16,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            queue.write_buffer(&buf, 0, bytemuck::cast_slice(&[premultiply, factor, 0.0, 0.0]));
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &params_layout,
-                entries: &[wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() }],
-            })
-        };
+        let proxy = compute.then(|| ProxyPipes::new(device, queue, norm16 && storage16));
         Store {
-            down_params: [param(1.0, 2.0), param(1.0, 1.0), param(0.0, 2.0)],
+            proxy,
+            norm16,
             max_dim: device.limits().max_texture_dimension_2d,
             device: device.clone(),
             queue: queue.clone(),
             layout,
-            down,
             layers: HashMap::new(),
             uploaded: 0,
         }
@@ -161,6 +141,27 @@ impl Store {
     /// read with `textureLoad` (fragment and compute shaders).
     pub fn layout(&self) -> &wgpu::BindGroupLayout {
         &self.layout
+    }
+
+    /// The texture format of full-size layers of a depth.
+    pub fn layer_format(&self, d: Depth) -> wgpu::TextureFormat {
+        match d {
+            Depth::U8 => wgpu::TextureFormat::Rgba8Unorm,
+            Depth::U16 if self.norm16 => wgpu::TextureFormat::Rgba16Unorm,
+            _ => wgpu::TextureFormat::Rgba32Float,
+        }
+    }
+
+    /// The texture format of proxies of layers of a depth.
+    pub fn proxy_format(&self, d: Depth) -> wgpu::TextureFormat {
+        match d {
+            Depth::U8 => wgpu::TextureFormat::Rgba8Unorm,
+            Depth::U16 if self.norm16 && self.proxy.as_ref().is_none_or(|p| p.finals.contains_key(&wgpu::TextureFormat::Rgba16Unorm)) => {
+                wgpu::TextureFormat::Rgba16Unorm
+            }
+            Depth::U16 => wgpu::TextureFormat::Rgba32Float,
+            Depth::F32 => wgpu::TextureFormat::Rgba16Float,
+        }
     }
 
     /// The largest texture side the device allows.
@@ -203,9 +204,9 @@ impl Store {
     }
 
     fn texture(&self, label: &str, size: (u32, u32), format: wgpu::TextureFormat, target: bool) -> wgpu::Texture {
-        let usage = wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_SRC
-            | if target { wgpu::TextureUsages::RENDER_ATTACHMENT } else { wgpu::TextureUsages::COPY_DST };
+        // Written by a compute shader, or uploaded to.
+        let write = if target { wgpu::TextureUsages::STORAGE_BINDING } else { wgpu::TextureUsages::COPY_DST };
+        let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | write;
         self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d { width: size.0.max(1), height: size.1.max(1), depth_or_array_layers: 1 },
@@ -244,8 +245,14 @@ impl Store {
                 let layout = wgpu::TexelCopyBufferLayout { offset: start as u64, bytes_per_row: Some(w as u32 * 16), rows_per_image: None };
                 self.queue.write_texture(at(r.y), bytemuck::cast_slice(&b.data), layout, full(r.h as i32));
             }
+            Pixels::U16(b) if tex.format() == wgpu::TextureFormat::Rgba16Unorm => {
+                let start = (r.y as usize * w + r.x as usize) * 8;
+                let layout = wgpu::TexelCopyBufferLayout { offset: start as u64, bytes_per_row: Some(w as u32 * 8), rows_per_image: None };
+                self.queue.write_texture(at(r.y), bytemuck::cast_slice(&b.data), layout, full(r.h as i32));
+            }
             Pixels::U16(b) => {
-                // Converted to floats a band of rows at a time (bounded memory).
+                // No 16-bit textures: converted to floats a band of rows at a
+                // time (bounded memory).
                 let band = (1 << 20) / r.w.max(1) as i32 + 1;
                 let mut y = r.y;
                 while y < r.bottom() {
@@ -265,7 +272,15 @@ impl Store {
 
     fn insert(&mut self, px: &Arc<Pixels>, texture: wgpu::Texture) {
         let bind = self.bind(&texture.create_view(&Default::default()));
-        let t = LayerTex { pixels: Arc::downgrade(px), texture, bind, size: (px.width(), px.height()), format: format_of(px), proxies: Vec::new() };
+        let t = LayerTex {
+            pixels: Arc::downgrade(px),
+            texture,
+            bind,
+            size: (px.width(), px.height()),
+            format: self.layer_format(px.depth()),
+            depth: px.depth(),
+            proxies: Vec::new(),
+        };
         self.layers.insert(key_of(px), t);
     }
 
@@ -278,7 +293,7 @@ impl Store {
         }
         let key = key_of(px);
         let size = (px.width(), px.height());
-        let format = format_of(px);
+        let format = self.layer_format(px.depth());
         let fits = |t: &LayerTex| t.size == size && t.format == format;
         let current = self.layers.get(&key).is_some_and(|t| fits(t) && t.pixels.upgrade().is_some_and(|p| Arc::ptr_eq(&p, px)));
         if current {
@@ -334,59 +349,236 @@ impl Store {
             return Some(p.clone());
         }
         let t = &self.layers[&key];
-        let p = self.make_proxy(&t.bind, t.size, max_side);
+        let p = match &self.proxy {
+            Some(pipes) => self.make_proxy(pipes, &t.texture, t.depth, max_side),
+            None => self.upload_proxy(px, max_side),
+        };
         self.layers.get_mut(&key).unwrap().proxies.push(p.clone());
         Some(p)
     }
 
-    /// Halves a texture level by level until it fits `max_side`.
-    fn make_proxy(&self, src: &wgpu::BindGroup, size: (u32, u32), max_side: u32) -> GpuProxy {
+    /// Halves a texture level by level until it fits `max_side`
+    /// (premultiplied, in floats), then writes the last level back in
+    /// straight alpha in the proxy format for `depth`.
+    fn make_proxy(&self, pipes: &ProxyPipes, src: &wgpu::Texture, depth: Depth, max_side: u32) -> GpuProxy {
+        let mut size = (src.width(), src.height());
         let (factor, _) = proxy_size(size.0, size.1, max_side);
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("imged proxy") });
-        let mut size = size;
-        let mut levels: Vec<(wgpu::Texture, wgpu::BindGroup)> = Vec::new();
+        let mut level = src.clone();
         let mut f = factor;
+        let mut first = true;
         loop {
             let halve = f > 1;
-            let params = match (levels.is_empty(), halve) {
-                (true, true) => &self.down_params[0],
-                (true, false) => &self.down_params[1],
-                _ => &self.down_params[2],
+            let params = match (first, halve) {
+                (true, true) => &pipes.params[0],
+                (true, false) => &pipes.params[1],
+                _ => &pipes.params[2],
             };
             if halve {
                 size = (size.0.div_ceil(2), size.1.div_ceil(2));
                 f /= 2;
             }
-            let tex = self.texture("imged proxy level", size, PROXY_FORMAT, true);
-            let view = tex.create_view(&Default::default());
-            {
-                let mut r = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: None,
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                r.set_pipeline(&self.down);
-                r.set_bind_group(0, params, &[]);
-                r.set_bind_group(1, levels.last().map_or(src, |l| &l.1), &[]);
-                r.draw(0..3, 0..1);
-            }
-            let bind = self.bind(&view);
-            levels.push((tex, bind));
+            let next = self.texture("imged proxy level", size, LEVEL_FORMAT, true);
+            self.run(&mut enc, &pipes.down, params, &level, &next);
+            level = next;
+            first = false;
             if f <= 1 {
                 break;
             }
         }
+        let format = self.proxy_format(depth);
+        let texture = self.texture("imged proxy", size, format, true);
+        self.run(&mut enc, &pipes.finals[&format], &pipes.params[1], &level, &texture);
         self.queue.submit([enc.finish()]);
-        let (texture, _) = levels.pop().unwrap();
         let view = texture.create_view(&Default::default());
-        GpuProxy { texture, view, size, factor, max_side }
+        GpuProxy { texture, view, size, format, depth, factor, max_side }
+    }
+
+    /// One compute pass of a proxy pipeline over `dst`.
+    fn run(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        (pipe, layout): &(wgpu::ComputePipeline, wgpu::BindGroupLayout),
+        params: &wgpu::BindGroup,
+        src: &wgpu::Texture,
+        dst: &wgpu::Texture,
+    ) {
+        let (sv, dv) = (src.create_view(&Default::default()), dst.create_view(&Default::default()));
+        let io = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&sv) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&dv) },
+            ],
+        });
+        let mut c = enc.begin_compute_pass(&Default::default());
+        c.set_pipeline(pipe);
+        c.set_bind_group(0, params, &[]);
+        c.set_bind_group(1, &io, &[]);
+        c.dispatch_workgroups(dst.width().div_ceil(8), dst.height().div_ceil(8), 1);
+    }
+
+    /// Without compute shaders: the proxy made on the CPU, uploaded.
+    fn upload_proxy(&self, px: &Pixels, max_side: u32) -> GpuProxy {
+        let p = imged_core::ops::proxy::proxy_cpu(px, max_side);
+        let size = (p.pixels.width(), p.pixels.height());
+        let (depth, format) = (px.depth(), self.proxy_format(px.depth()));
+        let bytes: Vec<u8> = match (&p.pixels, format) {
+            (Pixels::U8(b), _) => b.data.clone(),
+            (Pixels::U16(b), wgpu::TextureFormat::Rgba16Unorm) => bytemuck::cast_slice(&b.data).to_vec(),
+            (Pixels::U16(b), _) => bytemuck::cast_slice(&b.data.iter().map(|v| *v as f32 / 65535.0).collect::<Vec<f32>>()).to_vec(),
+            (Pixels::F32(b), _) => bytemuck::cast_slice(&b.data.iter().map(|v| half::f16::from_f32(*v)).collect::<Vec<_>>()).to_vec(),
+        };
+        let texture = self.texture("imged proxy", size, format, false);
+        self.queue.write_texture(
+            texture.as_image_copy(),
+            &bytes,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size.0 * bytes_per_pixel(format) as u32), rows_per_image: None },
+            wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        );
+        let view = texture.create_view(&Default::default());
+        GpuProxy { texture, view, size, format, depth, factor: p.factor, max_side: max_side.max(1) }
+    }
+
+    /// Reads a texture back to the CPU (waits for the GPU).
+    pub(crate) fn read(&self, tex: &wgpu::Texture, size: (u32, u32)) -> Option<Vec<u8>> {
+        let (w, h) = size;
+        let bpp = bytes_per_pixel(tex.format()) as u32;
+        let row = (w * bpp).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("imged readback"),
+            size: row as u64 * h as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None },
+            },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        self.queue.submit([enc.finish()]);
+        let slice = buf.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        self.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).ok()?;
+        let bytes = slice.get_mapped_range().ok()?;
+        let mut out = Vec::with_capacity((w * bpp * h) as usize);
+        for y in 0..h as usize {
+            out.extend_from_slice(&bytes[y * row as usize..y * row as usize + (w * bpp) as usize]);
+        }
+        drop(bytes);
+        buf.unmap();
+        Some(out)
+    }
+
+    /// Brings a proxy to the CPU, in the layer's depth (straight alpha).
+    pub fn read_proxy(&self, p: &GpuProxy) -> Option<imged_core::ops::proxy::Proxy> {
+        let bytes = self.read(&p.texture, p.size)?;
+        let (width, height) = p.size;
+        let pixels = match (p.depth, p.format) {
+            (Depth::U8, _) => Pixels::U8(Buffer { width, height, data: bytes }),
+            (Depth::U16, wgpu::TextureFormat::Rgba16Unorm) => Pixels::U16(Buffer { width, height, data: bytemuck::pod_collect_to_vec(&bytes) }),
+            (Depth::U16, _) => {
+                let f: Vec<f32> = bytemuck::pod_collect_to_vec(&bytes);
+                Pixels::U16(Buffer { width, height, data: f.iter().map(|v| (v.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16).collect() })
+            }
+            (Depth::F32, _) => {
+                let h: Vec<half::f16> = bytemuck::pod_collect_to_vec(&bytes);
+                Pixels::F32(Buffer { width, height, data: h.iter().map(|v| v.to_f32()).collect() })
+            }
+        };
+        Some(imged_core::ops::proxy::Proxy { pixels, factor: p.factor })
+    }
+}
+
+impl ProxyPipes {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue, norm16: bool) -> ProxyPipes {
+        let params_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("imged proxy params"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                count: None,
+            }],
+        });
+        let param = |premultiply: f32, factor: f32| {
+            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("imged proxy params"),
+                size: 16,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&buf, 0, bytemuck::cast_slice(&[premultiply, factor, 0.0, 0.0]));
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &params_layout,
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() }],
+            })
+        };
+        // One shader per target format (storage textures name their format).
+        let pipeline = |format: wgpu::TextureFormat, entry: &str| {
+            let (name, clamp) = match format {
+                wgpu::TextureFormat::Rgba8Unorm => ("rgba8unorm", true),
+                wgpu::TextureFormat::Rgba16Unorm => ("rgba16unorm", true),
+                wgpu::TextureFormat::Rgba16Float => ("rgba16float", false),
+                _ => ("rgba32float", false),
+            };
+            let clamp = if clamp { "clamp(o, vec4<f32>(0.0), vec4<f32>(1.0))" } else { "o" };
+            let src = include_str!("proxy.wgsl").replace("FORMAT", name).replace("CLAMP", clamp);
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(entry), source: wgpu::ShaderSource::Wgsl(src.into()) });
+            let io = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("imged proxy io"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::StorageTexture {
+                            access: wgpu::StorageTextureAccess::WriteOnly,
+                            format,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(entry),
+                bind_group_layouts: &[Some(&params_layout), Some(&io)],
+                immediate_size: 0,
+            });
+            let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&pl),
+                module: &module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+            (pipe, io)
+        };
+        let mut formats = vec![wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureFormat::Rgba16Float, wgpu::TextureFormat::Rgba32Float];
+        if norm16 {
+            formats.push(wgpu::TextureFormat::Rgba16Unorm);
+        }
+        ProxyPipes {
+            params: [param(1.0, 2.0), param(1.0, 1.0), param(0.0, 2.0)],
+            down: pipeline(LEVEL_FORMAT, "cs_down"),
+            finals: formats.into_iter().map(|f| (f, pipeline(f, "cs_final"))).collect(),
+        }
     }
 }

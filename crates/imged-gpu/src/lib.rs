@@ -19,11 +19,18 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use imged_core::accel::{Accelerator, AxisWeights, ImageData, ImageOut};
 use imged_core::ops::convolve::Kernel;
-use imged_core::ops::proxy::{unpremultiply, Proxy};
+use imged_core::ops::proxy::Proxy;
 use imged_core::pixels::Changes;
-use imged_core::{Buffer, Pixels};
+use imged_core::Pixels;
 
-pub use store::{key_of, GpuProxy, LayerTex, Store, PROXY_FORMAT};
+/// Device features imged uses when the adapter has them: 16-bit textures,
+/// so 16-bit layers stay 16-bit on the GPU. Pass them as `required_features`
+/// when creating the device.
+pub fn wanted_features(adapter: &wgpu::Adapter) -> wgpu::Features {
+    adapter.features() & wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
+}
+
+pub use store::{key_of, GpuProxy, LayerTex, Store};
 pub use wgpu;
 
 /// A wgpu device and what imged keeps on it.
@@ -36,13 +43,20 @@ pub struct Gpu {
 }
 
 impl Gpu {
-    /// Uses an existing device (e.g. the window's).
+    /// Uses an existing device (e.g. the window's; create it with
+    /// [`wanted_features`] so 16-bit layers can stay 16-bit).
     pub fn new(adapter: &wgpu::Adapter, device: &wgpu::Device, queue: &wgpu::Queue) -> Arc<Gpu> {
         let info = adapter.get_info();
+        let compute = adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS);
+        let storage16 = compute
+            && adapter
+                .get_texture_format_features(wgpu::TextureFormat::Rgba16Unorm)
+                .allowed_usages
+                .contains(wgpu::TextureUsages::STORAGE_BINDING);
         Arc::new(Gpu {
             adapter: format!("{} ({:?})", info.name, info.backend),
             filters: filters::Filters::new(adapter, device, queue),
-            store: Mutex::new(Store::new(device, queue)),
+            store: Mutex::new(Store::new(device, queue, compute, storage16)),
             device: device.clone(),
             queue: queue.clone(),
         })
@@ -53,7 +67,12 @@ impl Gpu {
     pub fn headless() -> Option<Arc<Gpu>> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let adapter = pollster::block_on(wgpu::util::initialize_adapter_from_env_or_default(&instance, None)).ok()?;
-        let desc = wgpu::DeviceDescriptor { label: Some("imged"), required_limits: adapter.limits(), ..Default::default() };
+        let desc = wgpu::DeviceDescriptor {
+            label: Some("imged"),
+            required_features: wanted_features(&adapter),
+            required_limits: adapter.limits(),
+            ..Default::default()
+        };
         let (device, queue) = pollster::block_on(adapter.request_device(&desc)).ok()?;
         Some(Gpu::new(&adapter, &device, &queue))
     }
@@ -86,41 +105,10 @@ impl Gpu {
         self.store().proxy(px, pending, max_side)
     }
 
-    /// Brings a proxy to the CPU: `F32` pixels, straight alpha. Waits for
-    /// the GPU.
+    /// Brings a proxy to the CPU, in the layer's depth (8-bit, 16-bit, or
+    /// float from half floats), straight alpha. Waits for the GPU.
     pub fn read_proxy(&self, p: &GpuProxy) -> Option<Proxy> {
-        let (w, h) = p.size;
-        let row = (w * 8).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("imged proxy readback"),
-            size: row as u64 * h as u64,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut enc = self.device.create_command_encoder(&Default::default());
-        enc.copy_texture_to_buffer(
-            p.texture.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buf,
-                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None },
-            },
-            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-        );
-        self.queue.submit([enc.finish()]);
-        let slice = buf.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        self.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).ok()?;
-        let bytes = slice.get_mapped_range().ok()?;
-        let mut data = Vec::with_capacity(w as usize * h as usize * 4);
-        for y in 0..h as usize {
-            let line: &[half::f16] = bytemuck::cast_slice(&bytes[y * row as usize..y * row as usize + w as usize * 8]);
-            for px in line.chunks_exact(4) {
-                data.extend(unpremultiply([px[0].to_f32(), px[1].to_f32(), px[2].to_f32(), px[3].to_f32()]));
-            }
-        }
-        drop(bytes);
-        buf.unmap();
-        Some(Proxy { pixels: Pixels::F32(Buffer { width: w, height: h, data }), factor: p.factor })
+        self.store().read_proxy(p)
     }
 }
 
@@ -154,6 +142,7 @@ impl Accelerator for Accel {
 mod tests {
     use super::*;
     use imged_core::ops::proxy::proxy_cpu;
+    use imged_core::Buffer;
 
     fn layer<T: imged_core::Channel>(w: u32, h: u32) -> Arc<Pixels> {
         Arc::new(Pixels::from_buffer(Buffer::<T>::from_fn(w, h, |x, y| {
@@ -172,14 +161,20 @@ mod tests {
     }
 
     fn max_diff(a: &Proxy, b: &Proxy) -> f32 {
-        let (Pixels::F32(a), Pixels::F32(b)) = (&a.pixels, &b.pixels) else { panic!("proxies are F32") };
-        assert_eq!((a.width, a.height), (b.width, b.height));
-        // Compared premultiplied: colors of nearly transparent pixels don't matter.
-        a.data
-            .chunks(4)
-            .zip(b.data.chunks(4))
-            .flat_map(|(p, q)| (0..4).map(move |k| if k == 3 { (p[3] - q[3]).abs() } else { (p[k] * p[3] - q[k] * q[3]).abs() }))
-            .fold(0.0, f32::max)
+        assert_eq!(a.pixels.depth(), b.pixels.depth(), "proxies keep the layer's depth");
+        assert_eq!((a.pixels.width(), a.pixels.height()), (b.pixels.width(), b.pixels.height()));
+        let mut worst = 0.0f32;
+        for y in 0..a.pixels.height() {
+            for x in 0..a.pixels.width() {
+                let (p, q) = (a.pixels.get(x, y), b.pixels.get(x, y));
+                // Compared premultiplied: colors of nearly transparent pixels don't matter.
+                for k in 0..4 {
+                    let d = if k == 3 { p[3] - q[3] } else { p[k] * p[3] - q[k] * q[3] };
+                    worst = worst.max(d.abs());
+                }
+            }
+        }
+        worst
     }
 
     /// GPU proxies match the CPU's, at every depth, size and level count;
@@ -197,8 +192,15 @@ mod tests {
                 let got = gpu.read_proxy(&p).unwrap();
                 let want = proxy_cpu(px, max_side);
                 assert_eq!(got.factor, want.factor);
+                assert_eq!(p.format, gpu.store().proxy_format(px.depth()));
                 let d = max_diff(&got, &want);
-                assert!(d < 2e-3, "{:?} {}x{} at {max_side}: differs by {d}", px.depth(), px.width(), px.height());
+                // One 8-bit level; 16-bit rounding; half floats.
+                let tol = match px.depth() {
+                    imged_core::Depth::U8 => 1.01 / 255.0,
+                    imged_core::Depth::U16 => 2.0 / 65535.0,
+                    imged_core::Depth::F32 => 2e-3,
+                };
+                assert!(d <= tol, "{:?} {}x{} at {max_side}: differs by {d}", px.depth(), px.width(), px.height());
             }
         }
         // Cached: asking again makes no new texture.
@@ -211,7 +213,7 @@ mod tests {
         let before = gpu.store().uploaded;
         paint(&mut l, imged_core::Rect::new(10, 10, 20, 20), [1.0, 0.0, 0.0, 1.0]);
         let got = gpu.read_proxy(&gpu.proxy(&l.pixels, l.changes(), 64).unwrap()).unwrap();
-        assert!(max_diff(&got, &proxy_cpu(&l.pixels, 64)) < 2e-3);
+        assert!(max_diff(&got, &proxy_cpu(&l.pixels, 64)) < 1.01 / 255.0);
         // (The layer was new to the GPU: one full upload.)
         assert_eq!(gpu.store().uploaded - before, 301 * 157);
         // A renderer takes the changes once it has uploaded them; until
@@ -220,43 +222,61 @@ mod tests {
         let before = gpu.store().uploaded;
         paint(&mut l, imged_core::Rect::new(0, 0, 4, 4), [0.0, 1.0, 0.0, 1.0]);
         let got = gpu.read_proxy(&gpu.proxy(&l.pixels, l.changes(), 64).unwrap()).unwrap();
-        assert!(max_diff(&got, &proxy_cpu(&l.pixels, 64)) < 2e-3);
+        assert!(max_diff(&got, &proxy_cpu(&l.pixels, 64)) < 1.01 / 255.0);
         assert_eq!(gpu.store().uploaded - before, 16, "only the edit is uploaded");
 
         // Through imged-core's hook.
         gpu.register();
         let p = l.proxy(64);
-        assert!(max_diff(&p, &proxy_cpu(&l.pixels, 64)) < 2e-3);
+        assert!(max_diff(&p, &proxy_cpu(&l.pixels, 64)) < 1.01 / 255.0);
     }
 
-    /// Full-size textures keep float values exactly (HDR included).
+    /// Without compute shaders, proxies are made on the CPU and uploaded,
+    /// in the same formats.
     #[test]
-    fn float_layers_are_full_precision() {
+    fn proxies_without_compute() {
         let Some(gpu) = Gpu::headless() else { return };
-        let px = Arc::new(Pixels::F32(Buffer { width: 2, height: 1, data: vec![1.000_123, 7.5, -0.25, 1.0, 0.1, 0.2, 0.3, 0.4] }));
-        let mut store = gpu.store();
-        assert!(store.upload(&px, None));
-        let t = store.get(key_of(&px)).unwrap();
-        assert_eq!(t.format, wgpu::TextureFormat::Rgba32Float);
-        let tex = t.texture.clone();
-        drop(store);
-        let buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: 256,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut enc = gpu.device.create_command_encoder(&Default::default());
-        enc.copy_texture_to_buffer(
-            tex.as_image_copy(),
-            wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: None } },
-            wgpu::Extent3d { width: 2, height: 1, depth_or_array_layers: 1 },
-        );
-        gpu.queue.submit([enc.finish()]);
-        buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
-        let back: Vec<f32> = bytemuck::pod_collect_to_vec(&buf.slice(..).get_mapped_range().unwrap()[..32]);
-        let Pixels::F32(b) = &*px else { unreachable!() };
-        assert_eq!(back, b.data);
+        let mut store = Store::new(&gpu.device, &gpu.queue, false, false);
+        for px in [layer::<u8>(90, 70), layer::<u16>(90, 70), layer::<f32>(90, 70)] {
+            let p = store.proxy(&px, None, 20).unwrap();
+            assert_eq!(p.format, store.proxy_format(px.depth()));
+            let got = store.read_proxy(&p).unwrap();
+            let d = max_diff(&got, &proxy_cpu(&px, 20));
+            assert!(d <= 1e-3, "{:?}: differs by {d}", px.depth());
+        }
+    }
+
+    /// Full-size textures have the layer's depth and keep its values
+    /// exactly (HDR floats included).
+    #[test]
+    fn layer_textures_keep_the_depth() {
+        let Some(gpu) = Gpu::headless() else { return };
+        let layers = [
+            Pixels::U8(Buffer { width: 2, height: 1, data: vec![0, 1, 128, 255, 7, 8, 9, 10] }),
+            Pixels::U16(Buffer { width: 2, height: 1, data: vec![0, 1, 32769, 65535, 7, 8, 9, 10] }),
+            Pixels::F32(Buffer { width: 2, height: 1, data: vec![1.000_123, 7.5, -0.25, 1.0, 0.1, 0.2, 0.3, 0.4] }),
+        ];
+        let norm16 = gpu.device.features().contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM);
+        eprintln!("16-bit textures: {norm16}");
+        for px in layers {
+            let px = Arc::new(px);
+            let mut store = gpu.store();
+            assert!(store.upload(&px, None));
+            let t = store.get(key_of(&px)).unwrap();
+            let want = match px.depth() {
+                imged_core::Depth::U8 => wgpu::TextureFormat::Rgba8Unorm,
+                imged_core::Depth::U16 if norm16 => wgpu::TextureFormat::Rgba16Unorm,
+                _ => wgpu::TextureFormat::Rgba32Float,
+            };
+            assert_eq!(t.format, want);
+            let back = store.read(&t.texture.clone(), (2, 1)).unwrap();
+            let same = match &*px {
+                Pixels::U8(b) => back == b.data,
+                Pixels::U16(b) if norm16 => back == bytemuck::cast_slice::<u16, u8>(&b.data),
+                Pixels::U16(b) => bytemuck::pod_collect_to_vec::<u8, f32>(&back).iter().zip(&b.data).all(|(f, v)| (f * 65535.0).round() as u16 == *v),
+                Pixels::F32(b) => back == bytemuck::cast_slice::<f32, u8>(&b.data),
+            };
+            assert!(same, "{:?} layer changed on the GPU", px.depth());
+        }
     }
 }

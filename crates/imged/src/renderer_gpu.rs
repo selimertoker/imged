@@ -3,8 +3,8 @@
 //!
 //! - Every layer (hidden ones too) and every preview is a texture in the
 //!   shared [`imged_gpu::Store`], kept between frames; edits upload only
-//!   what changed. 8-bit layers are `Rgba8Unorm`, 16-bit and float layers
-//!   `Rgba32Float` (full precision).
+//!   what changed. Textures have the layer's depth: `Rgba8Unorm`,
+//!   `Rgba16Unorm` or `Rgba32Float`.
 //! - Layers are drawn bottom to top into a premultiplied `Rgba16Float`
 //!   canvas with "over" blending. A filter layer reads that canvas and
 //!   writes the filtered result into a second one (ping-pong, only
@@ -301,7 +301,7 @@ impl GpuRenderer {
             filter: pipeline("imged filter", &[p, t, t], "vs_full", "fs_filter", ACC_FORMAT, None),
             display: pipeline("imged display", &[p, None, t], "vs_full", "fs_display", OUT_FORMAT, None),
             mip: pipeline("imged mip", &[None, None, None, mip], "vs_full", "fs_mip", OUT_FORMAT, None),
-            small: pipeline("imged thumbnail draw", &[p, None, None, mip], "vs_quad", "fs_small", ACC_FORMAT, Some(over)),
+            small: pipeline("imged thumbnail draw", &[p, t], "vs_quad", "fs_small", ACC_FORMAT, Some(over)),
             linear: device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("imged linear"),
                 mag_filter: wgpu::FilterMode::Linear,
@@ -648,17 +648,28 @@ impl GpuRenderer {
 
     /// Remakes the thumbnails of layers that changed (and of groups).
     fn update_thumbs(&mut self, doc: &Document) {
-        // Slots: to 8 bits, then one per group member.
+        // Proxies of the layers (kept by the store until a layer changes),
+        // straight alpha in the layer's depth.
+        let mut smalls: HashMap<usize, (wgpu::BindGroup, (u32, u32))> = HashMap::new();
+        for l in &doc.layers {
+            let key = key_of(&l.pixels);
+            if smalls.contains_key(&key) {
+                continue;
+            }
+            if let Some(p) = self.gpu.proxy(&l.pixels, None, THUMB_PX) {
+                smalls.insert(key, (self.tex_bind(&p.view), p.size));
+            }
+        }
+        // Each thumbnail draws its layers' proxies (a single layer: one, at
+        // its own size). Param slots: to 8 bits, then one per drawn proxy.
         let mut params = vec![Params { adj0: [1.0, 0.0, 0.0, 0.0], ..Default::default() }];
         let to8 = 0;
-        // Group members, drawn into the group's thumbnail.
-        struct Group {
+        struct Thumbnail {
             key: u64,
             size: (u32, u32),
             members: Vec<(usize, u32)>,
         }
-        let mut groups = Vec::new();
-        let mut singles = Vec::new();
+        let mut thumbs = Vec::new();
         let mut i = 0;
         while i < doc.layers.len() {
             let block = doc.block_at(i);
@@ -679,52 +690,38 @@ impl GpuRenderer {
                             ..Default::default()
                         });
                     }
-                    groups.push(Group { key: g, size, members: list });
+                    thumbs.push(Thumbnail { key: g, size, members: list });
                 }
-                None => singles.push((members[0].id, key_of(&members[0].pixels))),
+                None => {
+                    let key = key_of(&members[0].pixels);
+                    let Some((_, size)) = smalls.get(&key) else { continue };
+                    let (w, h) = (size.0 as f32, size.1 as f32);
+                    let slot = params.len() as u32;
+                    params.push(Params { rect: [0.0, 0.0, w, h], canvas: [w, h, 1.0, 0.0], ..Default::default() });
+                    thumbs.push(Thumbnail { key: members[0].id, size: *size, members: vec![(key, slot)] });
+                }
             }
         }
         self.thumb_params.write(&self.device, &self.queue, &self.pipes.params_layout, self.align, &params);
 
-        // Proxies of the layers (kept by the store until a layer changes).
-        let mut smalls: HashMap<usize, (wgpu::BindGroup, wgpu::BindGroup, (u32, u32))> = HashMap::new();
-        for l in &doc.layers {
-            let key = key_of(&l.pixels);
-            if smalls.contains_key(&key) {
-                continue;
-            }
-            if let Some(p) = self.gpu.proxy(&l.pixels, None, THUMB_PX) {
-                smalls.insert(key, (self.tex_bind(&p.view), self.sampled_bind(&p.view), p.size));
-            }
-        }
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("imged thumbnails") });
         let mut keep = HashSet::new();
-        for (id, key) in singles {
-            let Some((bind, _, size)) = smalls.get(&key) else { continue };
-            keep.insert(id);
-            let view = self.thumb_target(id, *size);
-            let mut r = pass(&mut enc, &view, true);
-            r.set_pipeline(&self.pipes.display);
-            r.set_bind_group(0, &self.thumb_params.bind, &[to8]);
-            r.set_bind_group(2, bind, &[]);
-            r.draw(0..3, 0..1);
-        }
-        for g in groups {
-            keep.insert(g.key);
-            let tex = self.texture("imged group thumbnail", g.size, ACC_FORMAT, 1, true);
+        for t in thumbs {
+            keep.insert(t.key);
+            let tex = self.texture("imged thumbnail canvas", t.size, ACC_FORMAT, 1, true);
             let view = tex.create_view(&Default::default());
             {
                 let mut r = pass(&mut enc, &view, true);
                 r.set_pipeline(&self.pipes.small);
-                for (key, slot) in &g.members {
-                    let Some((_, sampled, _)) = smalls.get(key) else { continue };
+                for (key, slot) in &t.members {
+                    let Some((bind, _)) = smalls.get(key) else { continue };
                     r.set_bind_group(0, &self.thumb_params.bind, &[slot * self.align]);
-                    r.set_bind_group(3, sampled, &[]);
+                    r.set_bind_group(1, bind, &[]);
                     r.draw(0..6, 0..1);
                 }
             }
             let bind = self.tex_bind(&view);
-            let target = self.thumb_target(g.key, g.size);
+            let target = self.thumb_target(t.key, t.size);
             let mut r = pass(&mut enc, &target, true);
             r.set_pipeline(&self.pipes.display);
             r.set_bind_group(0, &self.thumb_params.bind, &[to8]);
@@ -937,7 +934,8 @@ mod tests {
     fn render_state() -> Option<egui_wgpu::RenderState> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
-        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).ok()?;
+        let desc = wgpu::DeviceDescriptor { required_features: imged_gpu::wanted_features(&adapter), ..Default::default() };
+        let (device, queue) = pollster::block_on(adapter.request_device(&desc)).ok()?;
         let renderer = egui_wgpu::Renderer::new(&device, OUT_FORMAT, Default::default());
         Some(egui_wgpu::RenderState {
             adapter,

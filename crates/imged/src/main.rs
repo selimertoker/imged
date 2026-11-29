@@ -27,6 +27,8 @@ fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     if let WgpuSetup::CreateNew(new) = &mut c.wgpu_setup {
         new.device_descriptor = std::sync::Arc::new(|adapter| wgpu::DeviceDescriptor {
             label: Some("imged"),
+            // 16-bit textures, so 16-bit layers stay 16-bit on the GPU.
+            required_features: imged_gpu::wanted_features(adapter),
             required_limits: adapter.limits(),
             ..Default::default()
         });

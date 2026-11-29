@@ -9,8 +9,8 @@
 //
 // Live previews (imged_core::ops::transform::LiveEffect) are drawn from
 // the layer textures: `fs_fx` adjusts a layer (or cuts the selection out of
-// it), `fs_warp` maps it through a homography. Group thumbnails draw
-// their members' proxies (`fs_small`; proxies come from imged-gpu).
+// it), `fs_warp` maps it through a homography. Thumbnails draw layer
+// proxies (`fs_small`; proxies come from imged-gpu).
 
 struct Params {
     // x, y, w, h of the layer (canvas pixels)
@@ -315,9 +315,13 @@ fn fs_warp(v: VOut) -> @location(0) vec4<f32> {
 
 // ----- thumbnails ------------------------------------------------------------
 
-// A small (premultiplied) layer stretched over `rect`.
+// A proxy (straight alpha, any depth) stretched over `rect`, nearest
+// pixel, premultiplied for drawing.
 @fragment
 fn fs_small(v: VOut) -> @location(0) vec4<f32> {
+    let dims = vec2<i32>(textureDimensions(layer_tex));
     let uv = (v.pos.xy - P.rect.xy) / P.rect.zw;
-    return textureSampleLevel(mip_src, mip_sampler, uv, 0.0);
+    let i = clamp(vec2<i32>(floor(uv * vec2<f32>(dims))), vec2<i32>(0), dims - vec2<i32>(1));
+    let s = textureLoad(layer_tex, i, 0);
+    return vec4<f32>(s.rgb * s.a, s.a);
 }

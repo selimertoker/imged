@@ -304,9 +304,9 @@ crate (see *The imged-gpu crate*), which the renderer shares:
   sends a few hundred pixels, a move sends nothing. When an edit gives a
   layer a new buffer (copy on write, e.g. a buffer shared with the undo
   history), the old texture is reused or copied on the GPU instead of
-  uploading the whole layer again. 8-bit layers are `Rgba8Unorm` (exact);
-  16-bit and float layers are `Rgba32Float`, full precision (16 bytes a
-  pixel).
+  uploading the whole layer again. Textures have the layer's own depth:
+  8-bit layers are `Rgba8Unorm`, 16-bit layers `Rgba16Unorm` and float
+  layers `Rgba32Float`, so the GPU holds exactly the same values as the CPU.
 * A shader draws the layers bottom to top into a premultiplied 16-bit float
   canvas with "over" blending. A filter layer reads what is below and writes
   the filtered result into a second canvas texture (only allocated while
@@ -369,20 +369,31 @@ window can use it too.
   accelerator.
 * **Layer textures** (`Store`, `gpu.store()`): kept between uses and keyed by
   the layer's pixel buffer, uploaded with only what changed, shared by the
-  canvas renderer and everything else, so a layer is on the GPU once.
+  canvas renderer and everything else, so a layer is on the GPU once. They
+  have the layer's depth (8-bit, 16-bit, 32-bit float). 16-bit textures
+  need wgpu's `TEXTURE_FORMAT_16BIT_NORM` feature: create the device with
+  `imged_gpu::wanted_features(&adapter)` (the GUI and `headless()` do).
+  Without it, 16-bit layers use 32-bit floats, which hold every 16-bit
+  value exactly.
 * **Proxies**: a layer halved level by level (2×2 averages in premultiplied
-  alpha, like mipmap levels) until its longer side is at most the size asked
-  for, kept as half floats (`Rgba16Float`) until the layer changes. Each
-  proxy pixel covers exactly `factor`×`factor` layer pixels, so positions
-  map back exactly.
+  alpha and full float precision, like mipmap levels, by compute shaders)
+  until its longer side is at most the size asked for, then stored with
+  straight alpha and kept until the layer changes. Proxies of 8-bit layers
+  are 8-bit (`Rgba8Unorm`), of 16-bit layers 16-bit (`Rgba16Unorm`), and of
+  float layers half floats (`Rgba16Float`). Each proxy pixel covers exactly
+  `factor`×`factor` layer pixels, so positions map back exactly. Devices
+  without compute shaders get the same proxies computed on the CPU and
+  uploaded.
   * On the GPU: `gpu.proxy(&layer.pixels, layer.changes(), 2048)` returns a
-    `GpuProxy` (texture, view, size, factor) for further GPU work.
-  * On the CPU: `gpu.read_proxy(&p)` brings it back as `F32` pixels with
-    straight alpha (an `imged_core::ops::proxy::Proxy`).
+    `GpuProxy` (texture, view, size, format, factor) for further GPU work.
+  * On the CPU: `gpu.read_proxy(&p)` brings it back in the layer's depth
+    (`U8`, `U16`, or `F32` from the half floats), straight alpha (an
+    `imged_core::ops::proxy::Proxy`).
   * Through imged-core, without knowing about the GPU: `layer.proxy(2048)`
     (or `ops::proxy::proxy`) uses the GPU when one is registered and the
-    same halving on the CPU (`proxy_cpu`) otherwise. A test checks both give
-    the same pixels (within half-float rounding) at every depth.
+    same halving on the CPU (`proxy_cpu`) otherwise. Tests check both give
+    the same pixels at every depth (within one level of 8/16-bit rounding,
+    and half-float rounding for float layers).
   * `layer.changes()` passes edits the renderer hasn't uploaded yet without
     taking them from it; uploading them twice is harmless. For work on
     another thread, take the pixels and `changes()` together on the UI
@@ -412,7 +423,7 @@ crates/
     io/heif.rs    HEIC/HEIF through libheif;  io/jxl.rs  JPEG XL
   imged-gpu/    wgpu without a window: GPU context (from a device or headless)
     lib.rs        Gpu, proxies and their readback, the accelerator
-    store.rs      layer textures (change-tracked uploads), proxy levels (proxy.wgsl)
+    store.rs      layer textures (change-tracked uploads), proxies (proxy.wgsl, compute)
     filters.rs, filters.wgsl   compute-shader convolution and resize
   imged/        egui/eframe GUI (wgpu backend)
     app.rs        layout, input routing, action dispatch
