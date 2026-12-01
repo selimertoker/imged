@@ -5,7 +5,8 @@
 //! cargo run --release -p imged-gpu --features stitch --example stitch -- \
 //!     fixed.jpg moving.jpg FX FY MX MY out.png [--prefer-upper] [--projection] [--cpu]
 //! ```
-//! (FX, FY) and (MX, MY) are the same letter on each photo, in pixels.
+//! (FX, FY) and (MX, MY) are numbers: the pixel position of the same letter
+//! on each photo (an image viewer, or imged's status bar, shows them).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -31,7 +32,11 @@ fn main() -> Result<(), String> {
             None => println!("no GPU found: running on the CPU"),
         }
     }
-    let num = |s: &str| s.parse::<f32>().map_err(|e| e.to_string());
+    let num = |s: &str| {
+        s.parse::<f32>().map_err(|_| {
+            format!("`{s}` is not a number: FX FY are the pixel position of a letter on the first photo, MX MY of the same letter on the second (e.g. 3470 1630 1965 1775)")
+        })
+    };
     let t = Instant::now();
     let fixed = Arc::new(io::load(Path::new(pos[0]))?.pixels);
     let moving = Arc::new(io::load(Path::new(pos[1]))?.pixels);
