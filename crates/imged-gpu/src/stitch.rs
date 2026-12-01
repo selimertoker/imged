@@ -1,15 +1,16 @@
-//! Photo stitching's warp as a compute shader (stitch.wgsl), for
-//! imged-core's accelerator hook (see `imged_core::accel::StitchWarp`).
+//! Photo stitching on the GPU (stitch.wgsl), for imged-core's accelerator
+//! hooks: the warp and final render (`imged_core::accel::StitchWarp`) and
+//! the overlap analysis (`StitchAnalyze`).
 //!
 //! The layers are read from the store's textures (uploaded only if they
-//! aren't there yet, so in the GUI they usually are), and the result comes
-//! back in the requested depth, in horizontal bands that fit the device's
-//! buffer limits.
+//! aren't there yet, so in the GUI they usually are). Results come back in
+//! horizontal bands that fit the device's buffer limits, so full-size data
+//! only crosses to the CPU once, as the finished image.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
-use imged_core::accel::{GridField, StitchWarp};
+use imged_core::accel::{GridField, GridImage, StitchAnalyze, StitchWarp};
 use imged_core::{Buffer, Depth, Pixels};
 
 use crate::store::{key_of, Store};
@@ -30,13 +31,20 @@ struct Uniforms {
     qm23: [f32; 4],
     qf01: [f32; 4],
     qf23: [f32; 4],
+    crop: [i32; 4],
+    bg_a: [f32; 4],
+    bg_b: [f32; 4],
+    wgt: [f32; 4],
+    gsz: [i32; 4],
+    misc: [i32; 4],
 }
 
 pub struct StitchPipe {
     device: wgpu::Device,
     queue: wgpu::Queue,
     layout: wgpu::BindGroupLayout,
-    pipeline: wgpu::ComputePipeline,
+    warp: wgpu::ComputePipeline,
+    analyze: wgpu::ComputePipeline,
     limits: wgpu::Limits,
     /// Largest output band in bytes (lowered by the tests to check banding).
     band_cap: AtomicU64,
@@ -73,11 +81,32 @@ fn grid_data<'a>(g: Option<&GridField<'a>>) -> &'a [u8] {
     }
 }
 
+fn image_data<'a>(g: Option<&GridImage<'a>>) -> &'a [u8] {
+    match g {
+        Some(g) if !g.d.is_empty() => bytemuck::cast_slice(g.d),
+        _ => &[0u8; 16],
+    }
+}
+
+/// Small grids (backgrounds, blend weights) for the uniforms.
+fn image_params(g: Option<&GridImage>) -> ([f32; 4], [i32; 2]) {
+    match g {
+        Some(g) if !g.d.is_empty() => ([g.origin[0], g.origin[1], g.cell, 0.0], [g.w as i32, g.h as i32]),
+        _ => ([0.0, 0.0, 1.0, 0.0], [1, 1]),
+    }
+}
+
+/// A job's GPU inputs: uniforms (band fields filled per band) and buffers.
+struct Inputs {
+    base: Uniforms,
+    buffers: [wgpu::Buffer; 5], // field, flow, bg_a, bg_b, weights
+}
+
 impl StitchPipe {
     /// `textures`: the store's layout for a layer texture (`textureLoad`).
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, textures: &wgpu::BindGroupLayout) -> Option<StitchPipe> {
         let limits = device.limits();
-        if limits.max_storage_buffers_per_shader_stage < 3 || limits.max_compute_invocations_per_workgroup < 256 {
+        if limits.max_storage_buffers_per_shader_stage < 6 || limits.max_compute_invocations_per_workgroup < 256 {
             return None;
         }
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -85,13 +114,17 @@ impl StitchPipe {
             source: wgpu::ShaderSource::Wgsl(include_str!("stitch.wgsl").into()),
         });
         use wgpu::BufferBindingType as B;
+        let ro = B::Storage { read_only: true };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("imged stitch"),
             entries: &[
                 entry(0, B::Uniform),
-                entry(1, B::Storage { read_only: true }),
-                entry(2, B::Storage { read_only: true }),
+                entry(1, ro),
+                entry(2, ro),
                 entry(3, B::Storage { read_only: false }),
+                entry(4, ro),
+                entry(5, ro),
+                entry(6, ro),
             ],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -99,29 +132,31 @@ impl StitchPipe {
             bind_group_layouts: &[Some(textures), Some(textures), Some(&layout)],
             immediate_size: 0,
         });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("imged stitch warp"),
-            layout: Some(&pl),
-            module: &module,
-            entry_point: Some("warp"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        Some(StitchPipe { device: device.clone(), queue: queue.clone(), layout, pipeline, limits, band_cap: AtomicU64::new(256 << 20), lock: Mutex::new(()) })
-    }
-
-    fn init_buffer(&self, data: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
-        let size = (data.len() as u64).max(16).next_multiple_of(4);
-        let b = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage: usage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let mut padded = data.to_vec();
-        padded.resize(size as usize, 0);
-        self.queue.write_buffer(&b, 0, &padded);
-        b
+        let pipeline = |name: &str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(name),
+                layout: Some(&pl),
+                module: &module,
+                entry_point: Some(name),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        Some(StitchPipe {
+            device: device.clone(),
+            queue: queue.clone(),
+            layout,
+            warp: pipeline("warp"),
+            analyze: pipeline("analyze"),
+            limits,
+            band_cap: AtomicU64::new(256 << 20),
+            lock: Mutex::new(()),
+        })
     }
 
     /// The bind groups of the layers' textures (uploading what isn't there
     /// yet): moving, fixed (the moving one again without a fixed layer).
-    /// Only this needs the store; the warp itself runs without holding it,
+    /// Only this needs the store; the work itself runs without holding it,
     /// so the GUI's renderer isn't blocked meanwhile.
     pub fn textures(store: &mut Store, job: &StitchWarp) -> Option<(wgpu::BindGroup, wgpu::BindGroup)> {
         if !store.upload(job.moving.pixels, job.moving.pending) {
@@ -140,37 +175,48 @@ impl StitchPipe {
         Some((moving, fixed))
     }
 
-    /// See `imged_core::accel::Accelerator::stitch_warp`; `textures` from [`StitchPipe::textures`].
-    pub fn run(&self, textures: (wgpu::BindGroup, wgpu::BindGroup), job: &StitchWarp) -> Option<Pixels> {
-        use wgpu::BufferUsages as BU;
-        let r = job.rect;
-        if r.w == 0 || r.h == 0 {
-            return None;
-        }
-        let (moving, fixed) = textures;
-        let field_bytes = grid_data(Some(&job.field));
-        let flow_bytes = grid_data(job.flow.as_ref());
-        let fits = |b: u64| b <= self.limits.max_storage_buffer_binding_size && b <= self.limits.max_buffer_size;
-        if !fits(field_bytes.len() as u64) || !fits(flow_bytes.len() as u64) {
-            return None;
-        }
-        // Output in bands of rows that fit a buffer (at most 256 MB each).
-        let row = r.w as u64 * pixel_bytes(job.depth);
-        let cap = self.limits.max_storage_buffer_binding_size.min(self.limits.max_buffer_size).min(self.band_cap.load(Ordering::Relaxed));
-        let max_groups = self.limits.max_compute_workgroups_per_dimension as u64;
-        let band = (cap / row).min(max_groups * 16).min(r.h as u64) as u32;
-        if band == 0 || (r.w as u64).div_ceil(16) > max_groups {
-            return None;
-        }
+    fn buffer(&self, data: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
+        let size = (data.len() as u64).max(16).next_multiple_of(4);
+        let b = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage: usage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let mut padded = data.to_vec();
+        padded.resize(size as usize, 0);
+        self.queue.write_buffer(&b, 0, &padded);
+        b
+    }
 
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+    fn fits(&self, bytes: usize) -> bool {
+        let b = bytes as u64;
+        b <= self.limits.max_storage_buffer_binding_size && b <= self.limits.max_buffer_size
+    }
+
+    /// Uniforms and buffers shared by both entry points.
+    fn inputs(&self, job: &StitchWarp, bg: Option<(&GridImage, &GridImage)>) -> Option<Inputs> {
+        let blend = job.blend.as_ref();
+        let (bga, bgb) = match (bg, blend) {
+            (Some((a, b)), _) => (Some(a), Some(b)),
+            (None, Some(bl)) => (Some(&bl.bg_fixed), Some(&bl.bg_moving)),
+            _ => (None, None),
+        };
+        let wgt = blend.map(|b| &b.weights);
+        let data = [grid_data(Some(&job.field)), grid_data(job.flow.as_ref()), image_data(bga), image_data(bgb), image_data(wgt)];
+        if !data.iter().all(|d| self.fits(d.len())) {
+            return None;
+        }
         let h = &job.hinv;
         let (qm01, qm23) = quad(job.quad_moving);
         let (qf01, qf23) = quad(job.quad_fixed);
         let flow = job.flow.as_ref();
         let (fw, fh) = job.fixed.map_or((0, 0), |f| (f.pixels.width() as i32, f.pixels.height() as i32));
+        let (pa, sa) = image_params(bga);
+        let (pb, sb) = image_params(bgb);
+        let (pw, sw) = image_params(wgt);
+        let crop = match (bg, blend) {
+            (Some(_), _) => job.rect,
+            (None, Some(bl)) => bl.rect,
+            _ => imged_core::Rect::default(),
+        };
         let base = Uniforms {
-            rect: [r.x, r.y, r.w as i32, 0],
+            rect: [job.rect.x, job.rect.y, job.rect.w as i32, 0],
             sizes: [job.moving.pixels.width() as i32, job.moving.pixels.height() as i32, fw, fh],
             flags: [
                 match job.depth {
@@ -197,50 +243,97 @@ impl StitchPipe {
             qm23,
             qf01,
             qf23,
+            crop: [crop.x, crop.y, crop.w as i32, crop.h as i32],
+            bg_a: pa,
+            bg_b: pb,
+            wgt: pw,
+            gsz: [sa[0], sa[1], sb[0], sb[1]],
+            misc: [sw[0], sw[1], blend.is_some() as i32, 0],
         };
-        let field_buf = self.init_buffer(field_bytes, BU::STORAGE);
-        let flow_buf = self.init_buffer(flow_bytes, BU::STORAGE);
-        let out_size = (band as u64 * row).next_multiple_of(4);
-        let dst = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: out_size.max(16), usage: BU::STORAGE | BU::COPY_SRC, mapped_at_creation: false });
-        let read = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: out_size.max(16), usage: BU::MAP_READ | BU::COPY_DST, mapped_at_creation: false });
+        use wgpu::BufferUsages as BU;
+        Some(Inputs { base, buffers: data.map(|d| self.buffer(d, BU::STORAGE)) })
+    }
 
-        let mut bytes: Vec<u8> = Vec::with_capacity((row * r.h as u64) as usize);
+    /// Runs `pipeline` over `rows` output rows of `row` bytes each, in bands;
+    /// `band` sets a band's uniforms (first row, row count) and its
+    /// workgroup count across. Returns the bytes of all rows.
+    fn bands(
+        &self,
+        pipeline: &wgpu::ComputePipeline,
+        textures: &(wgpu::BindGroup, wgpu::BindGroup),
+        inputs: &Inputs,
+        rows: u32,
+        row: u64,
+        groups_x: u32,
+        band: impl Fn(&mut Uniforms, u32, u32),
+    ) -> Option<Vec<u8>> {
+        use wgpu::BufferUsages as BU;
+        let cap = self.limits.max_storage_buffer_binding_size.min(self.limits.max_buffer_size).min(self.band_cap.load(Ordering::Relaxed));
+        let max_groups = self.limits.max_compute_workgroups_per_dimension;
+        let per = (cap / row.max(1)).min(max_groups as u64 * 16).min(rows as u64) as u32;
+        if per == 0 || groups_x > max_groups {
+            return None;
+        }
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let size = (per as u64 * row).next_multiple_of(4).max(16);
+        let dst = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage: BU::STORAGE | BU::COPY_SRC, mapped_at_creation: false });
+        let read = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage: BU::MAP_READ | BU::COPY_DST, mapped_at_creation: false });
+        let mut bytes: Vec<u8> = Vec::with_capacity((row * rows as u64) as usize);
         let mut y = 0u32;
-        while y < r.h {
-            let bh = band.min(r.h - y);
-            let mut u = base;
-            u.rect[1] = r.y + y as i32;
-            u.rect[3] = bh as i32;
-            let ubuf = self.init_buffer(bytemuck::bytes_of(&u), BU::UNIFORM);
+        while y < rows {
+            let n = per.min(rows - y);
+            let mut u = inputs.base;
+            band(&mut u, y, n);
+            let ubuf = self.buffer(bytemuck::bytes_of(&u), BU::UNIFORM);
+            let b = &inputs.buffers;
             let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: None,
                 layout: &self.layout,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: field_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: flow_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: b[0].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: b[1].as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 3, resource: dst.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: b[2].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: b[3].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 6, resource: b[4].as_entire_binding() },
                 ],
             });
             let mut enc = self.device.create_command_encoder(&Default::default());
             {
                 let mut p = enc.begin_compute_pass(&Default::default());
-                p.set_pipeline(&self.pipeline);
-                p.set_bind_group(0, &moving, &[]);
-                p.set_bind_group(1, &fixed, &[]);
+                p.set_pipeline(pipeline);
+                p.set_bind_group(0, &textures.0, &[]);
+                p.set_bind_group(1, &textures.1, &[]);
                 p.set_bind_group(2, &bind, &[]);
-                p.dispatch_workgroups(r.w.div_ceil(16), bh.div_ceil(16), 1);
+                p.dispatch_workgroups(groups_x, n.div_ceil(16), 1);
             }
-            let n = (bh as u64 * row).next_multiple_of(4);
-            enc.copy_buffer_to_buffer(&dst, 0, &read, 0, n);
+            let len = n as u64 * row;
+            let copy = len.next_multiple_of(4);
+            enc.copy_buffer_to_buffer(&dst, 0, &read, 0, copy);
             self.queue.submit([enc.finish()]);
-            let slice = read.slice(..n);
+            let slice = read.slice(..copy);
             slice.map_async(wgpu::MapMode::Read, |_| {});
             self.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).ok()?;
-            bytes.extend_from_slice(&slice.get_mapped_range().ok()?[..(bh as u64 * row) as usize]);
+            bytes.extend_from_slice(&slice.get_mapped_range().ok()?[..len as usize]);
             read.unmap();
-            y += bh;
+            y += n;
         }
+        Some(bytes)
+    }
+
+    /// See `imged_core::accel::Accelerator::stitch_warp`; `textures` from [`StitchPipe::textures`].
+    pub fn run(&self, textures: (wgpu::BindGroup, wgpu::BindGroup), job: &StitchWarp) -> Option<Pixels> {
+        let r = job.rect;
+        if r.w == 0 || r.h == 0 {
+            return None;
+        }
+        let inputs = self.inputs(job, None)?;
+        let row = r.w as u64 * pixel_bytes(job.depth);
+        let bytes = self.bands(&self.warp, &textures, &inputs, r.h, row, r.w.div_ceil(16), |u, y, n| {
+            u.rect[1] = r.y + y as i32;
+            u.rect[3] = n as i32;
+        })?;
         let (width, height) = (r.w, r.h);
         Some(match job.depth {
             Depth::U8 => Pixels::U8(Buffer { width, height, data: bytes }),
@@ -248,14 +341,29 @@ impl StitchPipe {
             Depth::F32 => Pixels::F32(Buffer { width, height, data: bytemuck::pod_collect_to_vec(&bytes) }),
         })
     }
+
+    /// See `imged_core::accel::Accelerator::stitch_analyze`; `textures` from [`StitchPipe::textures`].
+    pub fn run_analyze(&self, textures: (wgpu::BindGroup, wgpu::BindGroup), job: &StitchAnalyze) -> Option<Vec<u32>> {
+        let r = job.warp.rect;
+        if r.w == 0 || r.h == 0 || job.warp.fixed.is_none() {
+            return None;
+        }
+        let inputs = self.inputs(&job.warp, Some((&job.bg_fixed, &job.bg_moving)))?;
+        let (hw, hh) = (r.w.div_ceil(2), r.h.div_ceil(2));
+        let bytes = self.bands(&self.analyze, &textures, &inputs, hh, hw as u64 * 8, hw.div_ceil(16), |u, y, n| {
+            u.misc[3] = y as i32;
+            u.rect[3] = n as i32;
+        })?;
+        Some(bytemuck::pod_collect_to_vec(&bytes))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
-    use imged_core::accel::{Source, StitchWarp};
-    use imged_core::ops::stitch::{render_cpu, Field, Homography, Mapping};
+    use imged_core::accel::{Source, StitchAnalyze, StitchWarp};
+    use imged_core::ops::stitch::{analyze_cpu, render_cpu, Blend, Field, Grid4, Homography, Mapping};
     use imged_core::{Buffer, Channel, Depth, Pixels, Rect};
 
     fn photo<T: Channel>(w: u32, h: u32, seed: u32) -> Arc<Pixels> {
@@ -276,28 +384,66 @@ mod tests {
         }
     }
 
-    /// The GPU warp matches `render_cpu` for every depth, with and without
-    /// the fixed layer, fields, flow and quads, and across output bands.
-    #[test]
-    fn gpu_stitch_warp_matches_cpu() {
-        let Some(gpu) = crate::Gpu::headless() else {
-            eprintln!("no GPU adapter: skipped");
-            return;
-        };
-        if gpu.stitch.is_none() {
-            eprintln!("no compute shaders: skipped");
-            return;
-        }
+    fn grid(w: usize, h: usize, cell: f32, origin: [f32; 2], f: impl Fn(usize, usize) -> [f32; 4]) -> Grid4 {
+        Grid4 { origin, cell, w, h, d: (0..w * h).map(|i| f(i % w, i / w)).collect() }
+    }
+
+    fn src(p: &Arc<Pixels>) -> Source<'_> {
+        Source { pixels: p, pending: None }
+    }
+
+    fn mapping() -> Mapping {
         let a = 0.2f64;
         let h = Homography([1.1 * a.cos(), -1.1 * a.sin(), 40.0, 1.1 * a.sin(), 1.1 * a.cos(), -25.0, 2e-4, -1e-4, 1.0]);
-        let map = Mapping {
+        Mapping {
             hinv: h.inverse().unwrap(),
             field: field(12, 10, 24.0, [-40.0, -30.0], 3.0),
             flow: Some(field(30, 20, 2.0, [60.0, 40.0], 1.5)),
             quad_fixed: Some([[5.0, 5.0], [290.0, 12.0], [280.0, 200.0], [10.0, 190.0]]),
             quad_moving: Some([[0.0, 0.0], [250.0, 0.0], [250.0, 180.0], [0.0, 180.0]]),
+        }
+    }
+
+    fn backgrounds() -> (Grid4, Grid4) {
+        let a = grid(40, 30, 4.0, [1.5, 1.5], |x, y| [0.5 + x as f32 * 0.01, 0.6, 0.4 + y as f32 * 0.01, 0.0]);
+        let b = grid(40, 30, 4.0, [1.5, 1.5], |x, y| [0.55, 0.5 + (x + y) as f32 * 0.005, 0.45, 0.0]);
+        (a, b)
+    }
+
+    fn gpu() -> Option<Arc<crate::Gpu>> {
+        let g = crate::Gpu::headless()?;
+        g.stitch.is_some().then_some(g)
+    }
+
+    /// Pixels differing by more than a couple of 8-bit levels may only be a
+    /// handful (f32 vs f64 math right at a quad edge or a pixel boundary).
+    fn assert_close(got: &Pixels, want: &Pixels, what: &str) {
+        assert_eq!((got.width(), got.height(), got.depth()), (want.width(), want.height(), want.depth()));
+        let (mut bad, mut worst) = (0, 0.0f32);
+        for y in 0..got.height() {
+            for x in 0..got.width() {
+                let (p, q) = (got.get(x, y), want.get(x, y));
+                let d = (0..4).map(|c| (p[c] - q[c]).abs()).fold(0.0, f32::max);
+                worst = worst.max(d);
+                bad += (d > 2.5 / 255.0) as usize;
+            }
+        }
+        assert!(bad <= (got.width() * got.height()) as usize / 2000, "{what}: {bad} pixels differ (worst {worst})");
+    }
+
+    /// The GPU warp matches `render_cpu` for every depth, with and without
+    /// the fixed layer, the blend, fields, flow and quads, and across bands.
+    #[test]
+    fn gpu_stitch_warp_matches_cpu() {
+        let Some(gpu) = gpu() else {
+            eprintln!("no GPU with compute shaders: skipped");
+            return;
         };
+        let map = mapping();
         let plain = Mapping { flow: None, quad_fixed: None, quad_moving: None, ..map.clone() };
+        let (bga, bgb) = backgrounds();
+        let weights = grid(30, 25, 4.0, [-10.0, -6.0], |x, y| [(x as f32 / 29.0), ((x + y) % 7) as f32 / 6.0, ((y % 5) as f32 / 4.0) * 0.5, 0.0]);
+        let blend = Blend { rect: Rect::new(-10, -6, 120, 100), bg_fixed: bga, bg_moving: bgb, weights };
         let rect = Rect::new(-37, -21, 341, 263);
         for depth in [Depth::U8, Depth::U16, Depth::F32] {
             let (fixed, moving) = match depth {
@@ -305,9 +451,16 @@ mod tests {
                 Depth::U16 => (photo::<u16>(300, 210, 1), photo::<u16>(260, 190, 5)),
                 Depth::F32 => (photo::<f32>(300, 210, 1), photo::<f32>(260, 190, 5)),
             };
-            for (m, with_fixed, cap) in [(&map, true, 1u64 << 28), (&map, false, 60_000), (&plain, true, 50_000)] {
+            let cases = [(&map, true, None, 1u64 << 28), (&map, false, None, 60_000), (&plain, true, None, 50_000), (&map, true, Some(&blend), 70_000)];
+            for (m, with_fixed, bl, cap) in cases {
                 gpu.stitch.as_ref().unwrap().band_cap.store(cap, std::sync::atomic::Ordering::Relaxed);
                 let job = StitchWarp {
+                    blend: bl.map(|b: &Blend| imged_core::accel::StitchBlend {
+                        rect: b.rect,
+                        bg_fixed: b.bg_fixed.view(),
+                        bg_moving: b.bg_moving.view(),
+                        weights: b.weights.view(),
+                    }),
                     moving: src(&moving),
                     fixed: with_fixed.then(|| src(&fixed)),
                     hinv: m.hinv.0,
@@ -319,29 +472,49 @@ mod tests {
                     depth,
                 };
                 let got = gpu.stitch_warp(&job).expect("GPU warp");
-                let want = render_cpu(with_fixed.then_some(&*fixed), &moving, m, rect, depth);
-                assert_eq!((got.width(), got.height(), got.depth()), (want.width(), want.height(), want.depth()));
-                // Count pixels off by more than a couple of 8-bit levels: only a
-                // handful may differ (f32 vs f64 math right at a quad edge or a
-                // pixel boundary).
-                let mut bad = 0;
-                let mut worst = 0.0f32;
-                for y in 0..rect.h {
-                    for x in 0..rect.w {
-                        let (p, q) = (got.get(x, y), want.get(x, y));
-                        let d = (0..4).map(|c| (p[c] - q[c]).abs()).fold(0.0, f32::max);
-                        worst = worst.max(d);
-                        if d > 2.5 / 255.0 {
-                            bad += 1;
-                        }
-                    }
-                }
-                assert!(bad <= (rect.w * rect.h) as usize / 2000, "{depth:?} fixed={with_fixed} cap={cap}: {bad} pixels differ (worst {worst})");
+                let want = render_cpu(with_fixed.then_some(&*fixed), &moving, m, bl, rect, depth);
+                assert_close(&got, &want, &format!("{depth:?} fixed={with_fixed} blend={} cap={cap}", bl.is_some()));
             }
         }
     }
 
-    fn src(p: &Arc<Pixels>) -> Source<'_> {
-        Source { pixels: p, pending: None }
+    /// The GPU analysis matches `analyze_cpu` (bytes within a level or two).
+    #[test]
+    fn gpu_stitch_analyze_matches_cpu() {
+        let Some(gpu) = gpu() else {
+            eprintln!("no GPU with compute shaders: skipped");
+            return;
+        };
+        let map = mapping();
+        let (bga, bgb) = backgrounds();
+        let (fixed, moving) = (photo::<u8>(300, 210, 1), photo::<u8>(260, 190, 5));
+        let rect = Rect::new(3, -5, 157, 121); // odd size: partial blocks
+        gpu.stitch.as_ref().unwrap().band_cap.store(2_000, std::sync::atomic::Ordering::Relaxed);
+        let job = StitchAnalyze {
+            warp: StitchWarp {
+                blend: None,
+                moving: src(&moving),
+                fixed: Some(src(&fixed)),
+                hinv: map.hinv.0,
+                field: map.field.grid(),
+                flow: map.flow.as_ref().map(Field::grid),
+                quad_moving: map.quad_moving,
+                quad_fixed: map.quad_fixed,
+                rect,
+                depth: Depth::U8,
+            },
+            bg_fixed: bga.view(),
+            bg_moving: bgb.view(),
+        };
+        let got = gpu.stitch_analyze(&job).expect("GPU analysis");
+        let want = analyze_cpu(&fixed, &moving, &map, rect, &bga, &bgb);
+        assert_eq!(got.len(), want.len());
+        let mut bad = 0;
+        for (g, w) in got.iter().zip(&want) {
+            let byte = |v: u32, s: u32| ((v >> s) & 0xff) as i32;
+            let close = (byte(*g, 0) - byte(*w, 0)).abs() <= 2 && (byte(*g, 8) - byte(*w, 8)).abs() <= 2;
+            bad += (!close || (g >> 16) != (w >> 16)) as usize;
+        }
+        assert!(bad <= got.len() / 500, "{bad} of {} blocks differ", got.len());
     }
 }

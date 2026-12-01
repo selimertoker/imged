@@ -20,7 +20,7 @@ pub mod store;
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use imged_core::accel::{Accelerator, AxisWeights, ImageData, ImageOut, StitchWarp};
+use imged_core::accel::{Accelerator, AxisWeights, ImageData, ImageOut, StitchAnalyze, StitchWarp};
 use imged_core::ops::convolve::Kernel;
 use imged_core::ops::proxy::Proxy;
 use imged_core::pixels::Changes;
@@ -121,6 +121,13 @@ impl Gpu {
         pipe.run(textures, job)
     }
 
+    /// Photo stitching's overlap analysis (see `imged_core::accel::StitchAnalyze`).
+    pub fn stitch_analyze(&self, job: &StitchAnalyze) -> Option<Vec<u32>> {
+        let pipe = self.stitch.as_ref()?;
+        let textures = stitch::StitchPipe::textures(&mut self.store(), &job.warp)?;
+        pipe.run_analyze(textures, job)
+    }
+
     /// Brings a proxy to the CPU in the layer's depth (8-bit, 16-bit or
     /// 32-bit float), straight alpha, without conversion. Waits for the GPU.
     pub fn read_proxy(&self, p: &GpuProxy) -> Option<Proxy> {
@@ -155,6 +162,10 @@ impl Accelerator for Accel {
 
     fn stitch_warp(&self, job: &StitchWarp) -> Option<Pixels> {
         self.0.stitch_warp(job)
+    }
+
+    fn stitch_analyze(&self, job: &StitchAnalyze) -> Option<Vec<u32>> {
+        self.0.stitch_analyze(job)
     }
 }
 

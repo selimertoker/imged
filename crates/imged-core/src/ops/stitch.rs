@@ -28,7 +28,7 @@ use crate::buffer::Buffer;
 use crate::document::Document;
 use crate::geom::Rect;
 use crate::layer::{Layer, LayerId};
-use crate::accel::{GridField, StitchWarp};
+use crate::accel::{GridField, GridImage, StitchAnalyze, StitchBlend, StitchWarp};
 use crate::pixel::{Channel, Depth, Px};
 use crate::pixels::Pixels;
 
@@ -302,12 +302,74 @@ pub(crate) fn over(a: Px, b: Px) -> Px {
     o
 }
 
-/// The blended overlap computed by the analysis, in fixed-layer coordinates.
-pub(crate) struct OverlapBlend {
+/// A small 4-channel image on a grid (see [`crate::accel::GridImage`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Grid4 {
+    pub origin: [f32; 2],
+    pub cell: f32,
+    pub w: usize,
+    pub h: usize,
+    pub d: Vec<[f32; 4]>,
+}
+
+impl Grid4 {
+    #[inline]
+    pub fn sample(&self, x: f32, y: f32) -> [f32; 4] {
+        let fx = ((x - self.origin[0]) / self.cell).clamp(0.0, (self.w - 1) as f32);
+        let fy = ((y - self.origin[1]) / self.cell).clamp(0.0, (self.h - 1) as f32);
+        let (x0, y0) = (fx.floor() as usize, fy.floor() as usize);
+        let (x1, y1) = ((x0 + 1).min(self.w - 1), (y0 + 1).min(self.h - 1));
+        let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+        let g = |x: usize, y: usize| self.d[y * self.w + x];
+        let (a, b, c, d) = (g(x0, y0), g(x1, y0), g(x0, y1), g(x1, y1));
+        let mut o = [0.0; 4];
+        for k in 0..4 {
+            let top = a[k] + (b[k] - a[k]) * tx;
+            let bot = c[k] + (d[k] - c[k]) * tx;
+            o[k] = top + (bot - top) * ty;
+        }
+        o
+    }
+
+    pub fn view(&self) -> GridImage<'_> {
+        GridImage { origin: self.origin, cell: self.cell, w: self.w as u32, h: self.h as u32, d: &self.d }
+    }
+}
+
+/// The inputs of the overlap blend (see [`crate::accel::StitchBlend`]).
+#[derive(Clone, Debug)]
+pub struct Blend {
     pub rect: Rect,
-    pub rgb: Vec<[f32; 3]>,
-    /// Where both layers are valid and `rgb` applies.
-    pub used: Vec<bool>,
+    pub bg_fixed: Grid4,
+    pub bg_moving: Grid4,
+    /// `[wa, c, s, 0]`: feathering, disagreement, and its choice.
+    pub weights: Grid4,
+}
+
+impl Blend {
+    fn view(&self) -> StitchBlend<'_> {
+        StitchBlend { rect: self.rect, bg_fixed: self.bg_fixed.view(), bg_moving: self.bg_moving.view(), weights: self.weights.view() }
+    }
+
+    /// The blended color of a and b (both opaque) at a fixed-layer point.
+    #[inline]
+    pub fn mix(&self, x: f32, y: f32, a: Px, b: Px) -> Px {
+        let w = self.weights.sample(x, y);
+        let (wa, c, s) = (w[0], w[1], w[2]);
+        let wr = s + (1.0 - c) * wa;
+        let (ba, bb) = (self.bg_fixed.sample(x, y), self.bg_moving.sample(x, y));
+        let mut o = [0.0, 0.0, 0.0, 1.0];
+        for ch in 0..3 {
+            let (ba, bb) = (ba[ch].max(1e-3), bb[ch].max(1e-3));
+            // The background follows the same weights as the ink, so a region
+            // where the photos disagree comes from the chosen photo as it is.
+            let bg = wr * ba + (1.0 - wr) * bb;
+            // Not capped at 1: where one photo is chosen this gives exactly its
+            // pixel, even where its background estimate is off.
+            o[ch] = bg * (wr * (a[ch] / ba).max(0.0) + (1.0 - wr) * (b[ch] / bb).max(0.0));
+        }
+        o
+    }
 }
 
 impl Field {
@@ -316,17 +378,29 @@ impl Field {
     }
 }
 
+/// The fixed layer's pixel at (x, y), transparent outside it or its projected area.
+#[inline]
+fn fixed_px(f: &Pixels, map: &Mapping, x: i32, y: i32) -> Px {
+    if x >= 0 && y >= 0 && (x as u32) < f.width() && (y as u32) < f.height() && map.fixed_used(x as f32, y as f32) {
+        f.get(x as u32, y as u32)
+    } else {
+        [0.0; 4]
+    }
+}
+
 /// [`render`] on the CPU: the reference for [`crate::accel::StitchWarp`].
-pub fn render_cpu(fixed: Option<&Pixels>, moving: &Pixels, map: &Mapping, rect: Rect, depth: Depth) -> Pixels {
-    fn go<T: Channel, M: Channel>(fixed: Option<&Pixels>, moving: &Buffer<M>, map: &Mapping, rect: Rect) -> Buffer<T> {
+pub fn render_cpu(fixed: Option<&Pixels>, moving: &Pixels, map: &Mapping, blend: Option<&Blend>, rect: Rect, depth: Depth) -> Pixels {
+    fn go<T: Channel, M: Channel>(fixed: Option<&Pixels>, moving: &Buffer<M>, map: &Mapping, blend: Option<&Blend>, rect: Rect) -> Buffer<T> {
         Buffer::<T>::from_fn(rect.w, rect.h, |i, j| {
             let (x, y) = (rect.x + i as i32, rect.y + j as i32);
-            let a = match fixed {
-                Some(f) if x >= 0 && y >= 0 && (x as u32) < f.width() && (y as u32) < f.height() && map.fixed_used(x as f32, y as f32) => {
-                    f.get(x as u32, y as u32)
+            let a = fixed.map_or([0.0; 4], |f| fixed_px(f, map, x, y));
+            if let Some(bl) = blend.filter(|bl| bl.rect.contains(x, y) && a[3] >= 0.99) {
+                let b = sample_moving(moving, map, x as f32, y as f32);
+                if b[3] >= 0.99 {
+                    return bl.mix(x as f32, y as f32, a, b);
                 }
-                _ => [0.0; 4],
-            };
+                return over(a, b);
+            }
             if a[3] >= 1.0 {
                 return a;
             }
@@ -335,7 +409,7 @@ pub fn render_cpu(fixed: Option<&Pixels>, moving: &Pixels, map: &Mapping, rect: 
     }
     macro_rules! with_out {
         ($t:ty) => {
-            crate::dispatch!(moving, m => Pixels::from_buffer(go::<$t, _>(fixed, m, map, rect)))
+            crate::dispatch!(moving, m => Pixels::from_buffer(go::<$t, _>(fixed, m, map, blend, rect)))
         };
     }
     match depth {
@@ -345,93 +419,118 @@ pub fn render_cpu(fixed: Option<&Pixels>, moving: &Pixels, map: &Mapping, rect: 
     }
 }
 
+fn warp_job<'a>(fixed: Option<Source<'a>>, moving: Source<'a>, map: &'a Mapping, blend: Option<&'a Blend>, rect: Rect, depth: Depth) -> StitchWarp<'a> {
+    StitchWarp {
+        blend: blend.map(Blend::view),
+        moving,
+        fixed,
+        hinv: map.hinv.0,
+        field: map.field.grid(),
+        flow: map.flow.as_ref().map(Field::grid),
+        quad_moving: map.quad_moving,
+        quad_fixed: map.quad_fixed,
+        rect,
+        depth,
+    }
+}
+
 /// Renders `rect` (fixed-layer coordinates) of the moving layer warped by
-/// `map`, with the fixed layer over it if given; on the GPU when there is
-/// one (see [`crate::accel::StitchWarp`]), otherwise with [`render_cpu`].
-pub(crate) fn render(fixed: Option<Source>, moving: Source, map: &Mapping, rect: Rect, depth: Depth) -> Pixels {
+/// `map`, with the fixed layer over it (or blended with it, with `blend`) if
+/// given; on the GPU when there is one (see [`crate::accel::StitchWarp`]),
+/// otherwise with [`render_cpu`].
+pub(crate) fn render(fixed: Option<Source>, moving: Source, map: &Mapping, blend: Option<&Blend>, rect: Rect, depth: Depth) -> Pixels {
     if let Some(a) = crate::accel::get() {
-        let job = StitchWarp {
-            moving,
-            fixed,
-            hinv: map.hinv.0,
-            field: map.field.grid(),
-            flow: map.flow.as_ref().map(Field::grid),
-            quad_moving: map.quad_moving,
-            quad_fixed: map.quad_fixed,
-            rect,
-            depth,
-        };
-        if let Some(p) = a.stitch_warp(&job) {
+        if let Some(p) = a.stitch_warp(&warp_job(fixed, moving, map, blend, rect, depth)) {
             if (p.width(), p.height(), p.depth()) == (rect.w, rect.h, depth) {
                 return p;
             }
         }
     }
-    render_cpu(fixed.map(|f| &**f.pixels), moving.pixels, map, rect, depth)
-}
-
-/// The merged image over `rect`: the fixed layer over the warped moving
-/// one, with the blended overlap written in.
-pub(crate) fn render_merged(fixed: Source, moving: Source, map: &Mapping, blend: &OverlapBlend, rect: Rect, depth: Depth) -> Pixels {
-    let mut out = render(Some(fixed), moving, map, rect, depth);
-    let r = blend.rect.intersect(&rect);
-    if !r.is_empty() {
-        crate::dispatch!(&mut out, b => {
-            let (bw, w) = (blend.rect.w as usize, b.width as usize);
-            b.data.par_chunks_mut(w * 4).enumerate().skip((r.y - rect.y) as usize).take(r.h as usize).for_each(|(j, row)| {
-                let y = rect.y + j as i32;
-                for x in r.x..r.right() {
-                    let k = (y - blend.rect.y) as usize * bw + (x - blend.rect.x) as usize;
-                    if blend.used[k] {
-                        let c = blend.rgb[k];
-                        let o = (x - rect.x) as usize * 4;
-                        for (ch, v) in [c[0], c[1], c[2], 1.0].into_iter().enumerate() {
-                            row[o + ch] = Channel::from_f32(v);
-                        }
-                    }
-                }
-            });
-        });
-    }
-    out
+    render_cpu(fixed.map(|f| &**f.pixels), moving.pixels, map, blend, rect, depth)
 }
 
 /// Renders the moving layer warped into place over `rect` (fixed-layer coordinates).
 pub(crate) fn render_warped(moving: Source, map: &Mapping, rect: Rect) -> Pixels {
-    render(None, moving, map, rect, moving.pixels.depth())
+    render(None, moving, map, None, rect, moving.pixels.depth())
 }
 
-/// Reads the fixed layer's pixels inside `r` as RGB + validity (alpha ≥ 0.99
-/// and inside the projected area).
-pub(crate) fn read_fixed(fixed: &Pixels, map: &Mapping, r: Rect) -> (Vec<[f32; 3]>, Vec<bool>) {
-    crate::dispatch!(fixed, b => read_rows(r, |x, y| {
-        if b.in_bounds(x, y) && map.fixed_used(x as f32, y as f32) { b.get(x as u32, y as u32) } else { [0.0; 4] }
-    }))
+/// The overlap at half size (see [`crate::accel::StitchAnalyze`]), decoded.
+pub struct Analysis {
+    pub w: usize,
+    pub h: usize,
+    pub fixed_avg: Vec<u8>,
+    pub fixed_min: Vec<u8>,
+    pub moving_avg: Vec<u8>,
+    pub moving_min: Vec<u8>,
+    pub fixed_valid: Vec<bool>,
+    pub moving_valid: Vec<bool>,
 }
 
-/// The moving layer warped into `r` as RGB + validity.
-pub(crate) fn read_warped(moving: Source, map: &Mapping, r: Rect) -> (Vec<[f32; 3]>, Vec<bool>) {
-    let px = render_warped(moving, map, r);
-    crate::dispatch!(&px, b => read_rows(r, |x, y| b.get((x - r.x) as u32, (y - r.y) as u32)))
-}
-
-fn read_rows(r: Rect, f: impl Fn(i32, i32) -> Px + Sync) -> (Vec<[f32; 3]>, Vec<bool>) {
-    let n = r.w as usize * r.h as usize;
-    let mut rgb = vec![[0.0f32; 3]; n];
-    let mut valid = vec![false; n];
-    if n == 0 {
-        return (rgb, valid);
+impl Analysis {
+    fn decode(w: usize, h: usize, words: &[u32]) -> Analysis {
+        let n = w * h;
+        let byte = |k: usize, s: u32| ((words[k] >> s) & 0xff) as u8;
+        Analysis {
+            w,
+            h,
+            fixed_avg: (0..n).map(|i| byte(2 * i, 0)).collect(),
+            fixed_min: (0..n).map(|i| byte(2 * i, 8)).collect(),
+            moving_avg: (0..n).map(|i| byte(2 * i + 1, 0)).collect(),
+            moving_min: (0..n).map(|i| byte(2 * i + 1, 8)).collect(),
+            fixed_valid: (0..n).map(|i| words[2 * i] >> 16 & 1 != 0).collect(),
+            moving_valid: (0..n).map(|i| words[2 * i + 1] >> 16 & 1 != 0).collect(),
+        }
     }
-    rgb.par_chunks_mut(r.w as usize).zip(valid.par_chunks_mut(r.w as usize)).enumerate().for_each(|(j, (row, vrow))| {
-        for i in 0..r.w as usize {
-            let p = f(r.x + i as i32, r.y + j as i32);
-            if p[3] >= 0.99 {
-                row[i] = [p[0], p[1], p[2]];
-                vrow[i] = true;
+}
+
+/// [`analyze`] on the CPU: the reference for [`crate::accel::StitchAnalyze`].
+pub fn analyze_cpu(fixed: &Pixels, moving: &Pixels, map: &Mapping, rect: Rect, bg_fixed: &Grid4, bg_moving: &Grid4) -> Vec<u32> {
+    let (w, h) = (rect.w as usize, rect.h as usize);
+    let (hw, hh) = (w.div_ceil(2), h.div_ceil(2));
+    let mut out = vec![0u32; hw * hh * 2];
+    let refl = |p: Px, bg: [f32; 4]| (0..3).map(|c| (p[c] / bg[c].max(1e-3)).clamp(0.0, 1.0)).fold(1.0f32, f32::min);
+    crate::dispatch!(moving, m => out.par_chunks_mut(hw * 2).enumerate().for_each(|(j, row)| {
+        for i in 0..hw {
+            let mut acc = [(0.0f32, 1.0f32, true); 2]; // sum, min, all valid
+            let mut n = 0.0;
+            for y in 2 * j..(2 * j + 2).min(h) {
+                for x in 2 * i..(2 * i + 2).min(w) {
+                    let (fx, fy) = (rect.x + x as i32, rect.y + y as i32);
+                    let a = fixed_px(fixed, map, fx, fy);
+                    let b = sample_moving(m, map, fx as f32, fy as f32);
+                    for (k, (p, bg)) in [(a, bg_fixed), (b, bg_moving)].into_iter().enumerate() {
+                        let ok = p[3] >= 0.99;
+                        let r = if ok { refl(p, bg.sample(fx as f32, fy as f32)) } else { 1.0 };
+                        acc[k].0 += r;
+                        acc[k].1 = acc[k].1.min(r);
+                        acc[k].2 &= ok;
+                    }
+                    n += 1.0;
+                }
+            }
+            for k in 0..2 {
+                let (s, mn, v) = acc[k];
+                row[2 * i + k] = ((s / n * 255.0) as u32) | ((mn * 255.0) as u32) << 8 | (v as u32) << 16;
             }
         }
+    }));
+    out
+}
+
+/// Compares the fixed layer with the warped moving one over `rect` at half
+/// size, on the GPU when there is one.
+pub(crate) fn analyze(fixed: Source, moving: Source, map: &Mapping, rect: Rect, bg_fixed: &Grid4, bg_moving: &Grid4) -> Analysis {
+    let (hw, hh) = ((rect.w as usize).div_ceil(2), (rect.h as usize).div_ceil(2));
+    let gpu = crate::accel::get().and_then(|a| {
+        let job = StitchAnalyze {
+            warp: warp_job(Some(fixed), moving, map, None, rect, Depth::U8),
+            bg_fixed: bg_fixed.view(),
+            bg_moving: bg_moving.view(),
+        };
+        a.stitch_analyze(&job).filter(|w| w.len() == hw * hh * 2)
     });
-    (rgb, valid)
+    let words = gpu.unwrap_or_else(|| analyze_cpu(fixed.pixels, moving.pixels, map, rect, bg_fixed, bg_moving));
+    Analysis::decode(hw, hh, &words)
 }
 
 // ----- applying the result to the document ----------------------------------

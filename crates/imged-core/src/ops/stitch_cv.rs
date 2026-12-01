@@ -404,8 +404,9 @@ fn quad_mask(w: usize, h: usize, q: &[[f32; 2]; 4]) -> R<Gray> {
 
 // ----- align ---------------------------------------------------------------
 
-/// A layer at working size: a proxy (see [`crate::ops::proxy`]), so a power
-/// of two smaller. Proxy pixel i covers layer pixels [i·f, (i+1)·f).
+/// A layer at working size: a proxy made on the CPU (see
+/// [`crate::ops::proxy::proxy_cpu`]; GPU-made ones differ by rounding, which
+/// would make the alignment depend on the device), so a power of two smaller. Proxy pixel i covers layer pixels [i·f, (i+1)·f).
 struct Work {
     /// Luminance on white.
     raw: Gray,
@@ -416,7 +417,8 @@ struct Work {
 
 impl Work {
     fn new(src: Source) -> R<Work> {
-        let p = crate::ops::proxy::proxy(src.pixels, src.pending, WORK);
+        // CPU proxies, so the GPU and the CPU path match on the same features.
+        let p = crate::ops::proxy::proxy_cpu(src.pixels, WORK);
         let raw = gray_of(&p.pixels);
         let flat = flatten_light(&raw)?;
         Ok(Work { raw, flat, f: p.factor as f64 })
@@ -709,97 +711,60 @@ fn check_plausible(h: &Homography, w: u32, ht: u32) -> R<()> {
 
 // ----- merge ---------------------------------------------------------------
 
-/// Background (paper/board color) around the overlap, on a grid of
-/// `cell`-pixel cells in fixed-layer coordinates (cell (i, j) covers
-/// [(gx0 + i)·cell, …+cell)), with strokes removed by a closing. Made from
-/// proxies, so no full-resolution pixels are read for it.
-struct Background {
-    gx0: i32,
-    gy0: i32,
-    cell: f32,
-    w: usize,
-    h: usize,
-    planes: [Vec<f32>; 3],
+/// Center of grid cell g (cells of `cell` pixels from 0) in layer coordinates.
+fn cell_center(cell: f32, g: i32) -> f32 {
+    g as f32 * cell + (cell - 1.0) / 2.0
 }
 
-impl Background {
-    /// The grid covering `o` (fixed-layer coordinates) with `cell`-pixel cells.
-    fn grid(o: Rect, cell: u32) -> (i32, i32, usize, usize) {
-        let c = cell as i32;
-        let (gx0, gy0) = (o.x.div_euclid(c), o.y.div_euclid(c));
-        let (gx1, gy1) = ((o.right() - 1).div_euclid(c), (o.bottom() - 1).div_euclid(c));
-        (gx0, gy0, (gx1 - gx0 + 1) as usize, (gy1 - gy0 + 1) as usize)
+/// Background (paper/board color) around the overlap `o`, on a grid of
+/// `cell`-pixel cells in fixed-layer coordinates, from per-cell colors
+/// (`None` where a cell has no valid pixels), with strokes removed by a
+/// closing. Returned as a grid image with the RGB in the first channels.
+fn background(o: Rect, cell: u32, k: i32, color: impl Fn(i32, i32) -> Option<[f32; 3]> + Sync) -> R<Grid4> {
+    let c = cell as i32;
+    let (gx0, gy0) = (o.x.div_euclid(c), o.y.div_euclid(c));
+    let (gx1, gy1) = ((o.right() - 1).div_euclid(c), (o.bottom() - 1).div_euclid(c));
+    let (w, h) = ((gx1 - gx0 + 1) as usize, (gy1 - gy0 + 1) as usize);
+    let cells: Vec<Option<[f32; 3]>> = (0..w * h).into_par_iter().map(|i| color(gx0 + (i % w) as i32, gy0 + (i / w) as i32)).collect();
+    let kk = (k / c).max(3) | 1;
+    let mut planes: [Vec<f32>; 3] = Default::default();
+    for (ch, plane) in planes.iter_mut().enumerate() {
+        let mut g = FImg { w, h, d: cells.iter().map(|v| v.map_or(f32::NAN, |p| p[ch])).collect() };
+        fill_holes(&mut g);
+        let closed = morph(&g, imgproc::MORPH_CLOSE, kk)?;
+        *plane = blur(&closed, kk as f32 / 2.0)?.d;
     }
+    Ok(Grid4 {
+        origin: [cell_center(cell as f32, gx0), cell_center(cell as f32, gy0)],
+        cell: cell as f32,
+        w,
+        h,
+        d: (0..w * h).map(|i| [planes[0][i], planes[1][i], planes[2][i], 0.0]).collect(),
+    })
+}
 
-    /// Center of cell (i, j) in fixed-layer pixel-center coordinates.
-    fn center(cell: f32, g: i32) -> f32 {
-        g as f32 * cell + (cell - 1.0) / 2.0
-    }
-
-    /// From per-cell colors (`None` where the cell has no valid pixels).
-    fn from_cells(o: Rect, cell: u32, k: i32, color: impl Fn(i32, i32) -> Option<[f32; 3]> + Sync) -> R<Background> {
-        let (gx0, gy0, w, h) = Background::grid(o, cell);
-        let cells: Vec<Option<[f32; 3]>> = (0..w * h).into_par_iter().map(|i| color(gx0 + (i % w) as i32, gy0 + (i / w) as i32)).collect();
-        let kk = (k / cell as i32).max(3) | 1;
-        let mut planes: [Vec<f32>; 3] = Default::default();
-        for (c, plane) in planes.iter_mut().enumerate() {
-            let mut g = FImg { w, h, d: cells.iter().map(|v| v.map_or(f32::NAN, |p| p[c])).collect() };
-            fill_holes(&mut g);
-            let closed = morph(&g, imgproc::MORPH_CLOSE, kk)?;
-            *plane = blur(&closed, kk as f32 / 2.0)?.d;
+/// The fixed layer's background, from its proxy (cells = proxy pixels).
+fn bg_fixed(p: &crate::ops::proxy::Proxy, map: &Mapping, o: Rect, k: i32) -> R<Grid4> {
+    let f = p.factor;
+    background(o, f, k, |gx, gy| {
+        let c = (cell_center(f as f32, gx), cell_center(f as f32, gy));
+        if gx < 0 || gy < 0 || gx as u32 >= p.pixels.width() || gy as u32 >= p.pixels.height() || !map.fixed_used(c.0, c.1) {
+            return None;
         }
-        Ok(Background { gx0, gy0, cell: cell as f32, w, h, planes })
-    }
+        let q = p.pixels.get(gx as u32, gy as u32);
+        (q[3] >= 0.5).then_some([q[0], q[1], q[2]])
+    })
+}
 
-    /// The fixed layer's background, from its proxy.
-    fn fixed(src: Source, map: &Mapping, o: Rect, k: i32) -> R<Background> {
-        let px = src.pixels;
-        let max_side = px.width().max(px.height()).div_ceil(4).max(1);
-        let p = crate::ops::proxy::proxy(px, src.pending, max_side);
-        let f = p.factor;
-        Background::from_cells(o, f, k, |gx, gy| {
-            let c = (Background::center(f as f32, gx), Background::center(f as f32, gy));
-            if gx < 0 || gy < 0 || gx as u32 >= p.pixels.width() || gy as u32 >= p.pixels.height() || !map.fixed_used(c.0, c.1) {
-                return None;
-            }
-            let q = p.pixels.get(gx as u32, gy as u32);
-            (q[3] >= 0.5).then_some([q[0], q[1], q[2]])
-        })
-    }
-
-    /// The moving layer's background in fixed-layer coordinates (on `like`'s
-    /// grid), sampled from its proxy through `map`.
-    fn moving(src: Source, map: &Mapping, o: Rect, k: i32, like: &Background) -> R<Background> {
-        let px = src.pixels;
-        let max_side = px.width().max(px.height()).div_ceil(4).max(1);
-        let p = crate::ops::proxy::proxy(px, src.pending, max_side);
-        let fm = p.factor as f32;
-        let cell = like.cell;
-        crate::dispatch!(&p.pixels, b => Background::from_cells(o, cell as u32, k, |gx, gy| {
-            let m = map.to_moving(Background::center(cell, gx), Background::center(cell, gy))?;
-            let q = b.sample_bilinear((m[0] + 0.5) / fm, (m[1] + 0.5) / fm);
-            (q[3] >= 0.5).then_some([q[0], q[1], q[2]])
-        }))
-    }
-
-    /// The background at a fixed-layer point.
-    #[inline]
-    fn at(&self, x: f32, y: f32) -> [f32; 3] {
-        let c0 = (Background::center(self.cell, self.gx0), Background::center(self.cell, self.gy0));
-        let fx = ((x - c0.0) / self.cell).clamp(0.0, (self.w - 1) as f32);
-        let fy = ((y - c0.1) / self.cell).clamp(0.0, (self.h - 1) as f32);
-        let (x0, y0) = (fx as usize, fy as usize);
-        let (x1, y1) = ((x0 + 1).min(self.w - 1), (y0 + 1).min(self.h - 1));
-        let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
-        let mut o = [0.0; 3];
-        for (c, p) in self.planes.iter().enumerate() {
-            let g = |x: usize, y: usize| p[y * self.w + x];
-            let top = g(x0, y0) + (g(x1, y0) - g(x0, y0)) * tx;
-            let bot = g(x0, y1) + (g(x1, y1) - g(x0, y1)) * tx;
-            o[c] = (top + (bot - top) * ty).max(1e-3);
-        }
-        o
-    }
+/// The moving layer's background in fixed-layer coordinates (on `cell`-pixel
+/// cells), sampled from its proxy through `map`.
+fn bg_moving(p: &crate::ops::proxy::Proxy, map: &Mapping, o: Rect, k: i32, cell: u32) -> R<Grid4> {
+    let fm = p.factor as f32;
+    crate::dispatch!(&p.pixels, b => background(o, cell, k, |gx, gy| {
+        let m = map.to_moving(cell_center(cell as f32, gx), cell_center(cell as f32, gy))?;
+        let q = b.sample_bilinear((m[0] + 0.5) / fm, (m[1] + 0.5) / fm);
+        (q[3] >= 0.5).then_some([q[0], q[1], q[2]])
+    }))
 }
 
 /// Replaces NaN cells (no valid pixels) by spreading their valid
@@ -839,63 +804,6 @@ fn fill_holes(g: &mut FImg) {
     let valid: Vec<f32> = g.d.iter().copied().filter(|v| !v.is_nan()).collect();
     let mean = if valid.is_empty() { 0.0 } else { valid.iter().sum::<f32>() / valid.len() as f32 };
     g.d.iter_mut().filter(|v| v.is_nan()).for_each(|v| *v = mean);
-}
-
-/// Darkest channel of the color divided by the background, at half size
-/// (2×2 blocks of the crop `o`): the block's average (for optical flow) and
-/// its minimum (darkest, so thin strokes survive, for finding ink), 0..255
-/// with 255 = empty board or not valid; and whether the whole block is valid.
-struct Half {
-    avg: Gray,
-    min: Gray,
-}
-
-fn half_reflectance(rgb: &[[f32; 3]], valid: &[bool], bg: &Background, o: Rect) -> Half {
-    let (w, h) = (o.w as usize, o.h as usize);
-    let (hw, hh) = (w.div_ceil(2), h.div_ceil(2));
-    let rows: Vec<(Vec<u8>, Vec<u8>)> = (0..hh)
-        .into_par_iter()
-        .map(|j| {
-            let (mut avg, mut min) = (vec![255u8; hw], vec![255u8; hw]);
-            for i in 0..hw {
-                let (mut s, mut n, mut m) = (0.0f32, 0.0f32, 1.0f32);
-                for y in 2 * j..(2 * j + 2).min(h) {
-                    for x in 2 * i..(2 * i + 2).min(w) {
-                        let k = y * w + x;
-                        let r = if valid[k] {
-                            let b = bg.at((o.x + x as i32) as f32, (o.y + y as i32) as f32);
-                            (0..3).map(|c| (rgb[k][c] / b[c]).clamp(0.0, 1.0)).fold(1.0f32, f32::min)
-                        } else {
-                            1.0
-                        };
-                        s += r;
-                        n += 1.0;
-                        m = m.min(r);
-                    }
-                }
-                avg[i] = (s / n * 255.0) as u8;
-                min[i] = (m * 255.0) as u8;
-            }
-            (avg, min)
-        })
-        .collect();
-    let (mut avg, mut min) = (Vec::with_capacity(hw * hh), Vec::with_capacity(hw * hh));
-    for (a, m) in rows {
-        avg.extend(a);
-        min.extend(m);
-    }
-    Half { avg: Img { w: hw, h: hh, d: avg }, min: Img { w: hw, h: hh, d: min } }
-}
-
-/// `valid` reduced to half size: true where the whole 2×2 block is valid.
-fn half_mask(valid: &[bool], w: usize, h: usize) -> Vec<bool> {
-    let (hw, hh) = (w.div_ceil(2), h.div_ceil(2));
-    (0..hw * hh)
-        .map(|k| {
-            let (i, j) = (k % hw, k / hw);
-            (2 * j..(2 * j + 2).min(h)).all(|y| (2 * i..(2 * i + 2).min(w)).all(|x| valid[y * w + x]))
-        })
-        .collect()
 }
 
 /// Bilinear sample of a grid whose node (i, j) is at `scale·(i, j) + off`.
@@ -987,6 +895,72 @@ fn rect_quad(w: u32, h: u32) -> [[f32; 2]; 4] {
     [[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]]
 }
 
+/// Regions where the photos disagree, at half size: ink in one photo where
+/// the other shows clean board around it (a few pixels of tolerance cover
+/// leftover misalignment, and parts that stick out of the board, like
+/// frames and the marker tray, shifting between viewpoints).
+struct Regions {
+    /// Region label per half-size pixel (0 = none).
+    lab: Vec<i32>,
+    /// Per label: kept (big enough), and taken from the fixed photo.
+    keep: Vec<bool>,
+    take_a: Vec<bool>,
+    count: usize,
+}
+
+impl Regions {
+    fn mask(&self) -> Vec<bool> {
+        self.lab.iter().map(|&l| self.keep[l as usize]).collect()
+    }
+}
+
+fn find_regions(an: &Analysis, bga: &Grid4, bgb: &Grid4, o: Rect, k: i32, opt: MergeOptions) -> R<Regions> {
+    let (hw, hh) = (an.w, an.h);
+    let both2: Vec<bool> = an.fixed_valid.iter().zip(&an.moving_valid).map(|(a, b)| *a && *b).collect();
+    let (strong, weak) = ((0.70 * 255.0) as u8, (0.88 * 255.0) as u8);
+    let half_center = |i: usize, base: i32| base as f32 + 2.0 * i as f32 + 0.5;
+    let board: Vec<bool> = (0..hw * hh)
+        .into_par_iter()
+        .map(|i| {
+            if !both2[i] {
+                return false;
+            }
+            let (x, y) = (half_center(i % hw, o.x), half_center(i / hw, o.y));
+            let (a, b) = (bga.sample(x, y), bgb.sample(x, y));
+            // Both see board (lenient: very bold writing darkens the estimate).
+            ((a[0] + a[1] + a[2]) / (b[0] + b[1] + b[2]).max(1e-6)).ln().abs() < 0.35
+        })
+        .collect();
+    let mask = |f: &dyn Fn(usize) -> bool| Gray { w: hw, h: hh, d: (0..hw * hh).map(|i| if f(i) { 255 } else { 0 }).collect() };
+    let weak_a = morph(&mask(&|i| an.fixed_min[i] < weak), imgproc::MORPH_DILATE, 13)?;
+    let weak_b = morph(&mask(&|i| an.moving_min[i] < weak), imgproc::MORPH_DILATE, 13)?;
+    let only_a = mask(&|i| board[i] && an.fixed_min[i] < strong && weak_b.d[i] == 0);
+    let only_b = mask(&|i| board[i] && an.moving_min[i] < strong && weak_a.d[i] == 0);
+    drop((weak_a, weak_b, board));
+    let grown = morph(&mask(&|i| only_a.d[i] != 0 || only_b.d[i] != 0), imgproc::MORPH_DILATE, (k / 2) | 1)?;
+    let (mut labels, mut stats, mut cents) = (Mat::default(), Mat::default(), Mat::default());
+    let n = imgproc::connected_components_with_stats_def(&grown.mat()?, &mut labels, &mut stats, &mut cents).cv()? as usize;
+    drop(grown);
+    let lab = Img::<i32>::from_mat(&labels)?.d;
+    let (mut sum_a, mut sum_b) = (vec![0usize; n], vec![0usize; n]);
+    for i in 0..hw * hh {
+        let l = lab[i] as usize;
+        sum_a[l] += (only_a.d[i] != 0) as usize;
+        sum_b[l] += (only_b.d[i] != 0) as usize;
+    }
+    let min_px = (k * k / 32).max(4) as usize;
+    let keep: Vec<bool> = (0..n).map(|l| l > 0 && sum_a[l].max(sum_b[l]) >= min_px).collect();
+    let take_a: Vec<bool> = (0..n).map(|l| if opt.prefer_upper { opt.fixed_on_top } else { sum_a[l] >= sum_b[l] }).collect();
+    let count = keep.iter().filter(|v| **v).count();
+    if std::env::var_os("IMGED_STITCH_DEBUG").is_some() {
+        for l in (0..n).filter(|&l| keep[l]) {
+            let st = |c: i32| stats.at_2d::<i32>(l as i32, c).copied().unwrap_or(0);
+            eprintln!("differs: fixed ({}, {}) {}x{} only fixed {} only moving {}", o.x + 2 * st(0), o.y + 2 * st(1), 2 * st(2), 2 * st(3), sum_a[l], sum_b[l]);
+        }
+    }
+    Ok(Regions { lab, keep, take_a, count })
+}
+
 pub(super) fn merge(fixed: Source, moving: Source, al: &Alignment, opt: MergeOptions, progress: Progress) -> R<StitchOutput> {
     let mut map = Mapping::new(al)?;
     let (fw, fh) = (fixed.pixels.width(), fixed.pixels.height());
@@ -1011,125 +985,82 @@ pub(super) fn merge(fixed: Source, moving: Source, al: &Alignment, opt: MergeOpt
     // Real context around the overlap (8 px: two quarter-size cells), so
     // the feathering sees where each photo ends.
     let o = Rect::new(ov.x - 8, ov.y - 8, ov.w + 16, ov.h + 16);
-    let (w, h) = (o.w as usize, o.h as usize);
     let k = ((fw.max(fh) / 120).max(15)) as i32 | 1;
 
-    step(progress, 0.05, "Warping")?;
-    let ((argb, ava), (brgb0, bva0)) = rayon::join(|| read_fixed(fixed.pixels, &map, o), || read_warped(moving, &map, o));
-    step(progress, 0.25, "Lighting")?;
-    let bga = Background::fixed(fixed, &map, o, k)?;
-    let ha = half_reflectance(&argb, &ava, &bga, o);
-    let both2 = {
-        let bgb0 = Background::moving(moving, &map, o, k, &bga)?;
-        let hb0 = half_reflectance(&brgb0, &bva0, &bgb0, o);
-        let both: Vec<bool> = ava.iter().zip(&bva0).map(|(a, b)| *a && *b).collect();
-        let both2 = half_mask(&both, w, h);
-        step(progress, 0.35, "Refining the alignment")?;
-        map.flow = Some(dense_flow(&ha.avg, &hb0.avg, &both2, o)?);
-        both2
-    };
-    drop((brgb0, bva0));
-    step(progress, 0.5, "Warping")?;
-    let (brgb, bva) = read_warped(moving, &map, o);
-    let bgb = Background::moving(moving, &map, o, k, &bga)?;
-    let hb = half_reflectance(&brgb, &bva, &bgb, o);
+    step(progress, 0.05, "Lighting")?;
+    // Backgrounds from quarter-size CPU proxies (the same on every device).
+    let side = |p: &Pixels| p.width().max(p.height()).div_ceil(4).max(1);
+    let (pa, pb) = rayon::join(
+        || crate::ops::proxy::proxy_cpu(fixed.pixels, side(fixed.pixels)),
+        || crate::ops::proxy::proxy_cpu(moving.pixels, side(moving.pixels)),
+    );
+    let cell = pa.factor;
+    let bga = bg_fixed(&pa, &map, o, k)?;
+    let bgb0 = bg_moving(&pb, &map, o, k, cell)?;
+
+    // The full-size work (warping, dividing by the background) happens in
+    // `analyze` (on the GPU when there is one); only half-size maps come back.
+    step(progress, 0.2, "Comparing the photos")?;
+    let an0 = analyze(fixed, moving, &map, o, &bga, &bgb0);
+    step(progress, 0.35, "Refining the alignment")?;
+    {
+        // Only where both photos show the same thing: ink that is in one
+        // photo only would be "matched" to whatever is near it in the other.
+        let differs = find_regions(&an0, &bga, &bgb0, o, k, opt)?.mask();
+        let both2: Vec<bool> = (0..an0.w * an0.h).map(|i| an0.fixed_valid[i] && an0.moving_valid[i] && !differs[i]).collect();
+        let a2 = Gray { w: an0.w, h: an0.h, d: an0.fixed_avg.clone() };
+        let b2 = Gray { w: an0.w, h: an0.h, d: an0.moving_avg.clone() };
+        map.flow = Some(dense_flow(&a2, &b2, &both2, o)?);
+    }
+    drop(an0);
+    step(progress, 0.5, "Comparing the photos")?;
+    let bgb = bg_moving(&pb, &map, o, k, cell)?;
+    drop((pa, pb));
+    let an = analyze(fixed, moving, &map, o, &bga, &bgb);
 
     // ---- where the photos disagree (at half size)
-    step(progress, 0.65, "Comparing the photos")?;
-    let (hw, hh) = (ha.min.w, ha.min.h);
-    let (strong, weak) = ((0.70 * 255.0) as u8, (0.88 * 255.0) as u8);
-    let half_center = |i: usize, base: i32| base as f32 + 2.0 * i as f32 + 0.5;
-    let board: Vec<bool> = (0..hw * hh)
-        .into_par_iter()
-        .map(|i| {
-            if !both2[i] {
-                return false;
-            }
-            let (x, y) = (half_center(i % hw, o.x), half_center(i / hw, o.y));
-            let (a, b) = (bga.at(x, y), bgb.at(x, y));
-            ((a[0] + a[1] + a[2]) / (b[0] + b[1] + b[2])).ln().abs() < 0.2
-        })
-        .collect();
-    let mask = |f: &dyn Fn(usize) -> bool| Gray { w: hw, h: hh, d: (0..hw * hh).map(|i| if f(i) { 255 } else { 0 }).collect() };
-    // Ink in one photo where the other shows clean board even a couple of
-    // pixels around (so leftover misalignment doesn't count).
-    let weak_a = morph(&mask(&|i| ha.min.d[i] < weak), imgproc::MORPH_DILATE, 13)?;
-    let weak_b = morph(&mask(&|i| hb.min.d[i] < weak), imgproc::MORPH_DILATE, 13)?;
-    let only_a = mask(&|i| board[i] && ha.min.d[i] < strong && weak_b.d[i] == 0);
-    let only_b = mask(&|i| board[i] && hb.min.d[i] < strong && weak_a.d[i] == 0);
-    drop((weak_a, weak_b, board));
-    let grown = morph(&mask(&|i| only_a.d[i] != 0 || only_b.d[i] != 0), imgproc::MORPH_DILATE, (k / 2) | 1)?;
-    let (mut labels, mut stats, mut cents) = (Mat::default(), Mat::default(), Mat::default());
-    let n = imgproc::connected_components_with_stats_def(&grown.mat()?, &mut labels, &mut stats, &mut cents).cv()? as usize;
-    drop(grown);
-    let lab = Img::<i32>::from_mat(&labels)?;
-    drop(labels);
-    let (mut sum_a, mut sum_b) = (vec![0usize; n], vec![0usize; n]);
-    for i in 0..hw * hh {
-        let l = lab.d[i] as usize;
-        sum_a[l] += (only_a.d[i] != 0) as usize;
-        sum_b[l] += (only_b.d[i] != 0) as usize;
-    }
-    let min_px = (k * k / 32).max(4) as usize;
-    let keep: Vec<bool> = (0..n).map(|l| l > 0 && sum_a[l].max(sum_b[l]) >= min_px).collect();
-    let take_a: Vec<bool> = (0..n).map(|l| if opt.prefer_upper { opt.fixed_on_top } else { sum_a[l] >= sum_b[l] }).collect();
-    let conflicts = keep.iter().filter(|v| **v).count();
-    if std::env::var_os("IMGED_STITCH_DEBUG").is_some() {
-        for l in (0..n).filter(|&l| keep[l]) {
-            let st = |c: i32| stats.at_2d::<i32>(l as i32, c).copied().unwrap_or(0);
-            eprintln!("conflict: fixed ({}, {}) {}x{} only_a {} only_b {}", o.x + 2 * st(0), o.y + 2 * st(1), 2 * st(2), 2 * st(3), sum_a[l], sum_b[l]);
-        }
-    }
-    let creg = FImg { w: hw, h: hh, d: lab.d.iter().map(|&l| keep[l as usize] as u8 as f32).collect() };
-    let sel = FImg { w: hw, h: hh, d: lab.d.iter().map(|&l| (keep[l as usize] && take_a[l as usize]) as u8 as f32).collect() };
-    drop((lab, only_a, only_b));
+    step(progress, 0.65, "Finding differences")?;
+    let (hw, hh) = (an.w, an.h);
+    let reg = find_regions(&an, &bga, &bgb, o, k, opt)?;
+    let conflicts = reg.count;
+    let (lab, keep, take_a) = (reg.lab, reg.keep, reg.take_a);
+    let creg = FImg { w: hw, h: hh, d: lab.iter().map(|&l| keep[l as usize] as u8 as f32).collect() };
+    let sel = FImg { w: hw, h: hh, d: lab.iter().map(|&l| (keep[l as usize] && take_a[l as usize]) as u8 as f32).collect() };
+    drop(lab);
     let (cs, ss) = (blur(&creg, 1.5)?, blur(&sel, 1.5)?);
     drop((creg, sel));
 
     // ---- feathering across the overlap (at quarter size)
     step(progress, 0.75, "Blending")?;
-    let (qw, qh) = (w.div_ceil(4), h.div_ceil(4));
+    let (qw, qh) = (hw.div_ceil(2), hh.div_ceil(2));
     let dist = |v: &[bool]| -> R<FImg> {
-        let g = Gray {
-            w: qw,
-            h: qh,
-            d: (0..qw * qh).map(|q| v[((q / qw) * 4 + 2).min(h - 1) * w + ((q % qw) * 4 + 2).min(w - 1)] as u8 * 255).collect(),
-        };
+        let g = Gray { w: qw, h: qh, d: (0..qw * qh).map(|q| v[((q / qw) * 2 + 1).min(hh - 1) * hw + ((q % qw) * 2 + 1).min(hw - 1)] as u8 * 255).collect() };
         let mut out = Mat::default();
         imgproc::distance_transform_def(&g.mat()?, &mut out, DIST_L2, DIST_MASK_5).cv()?;
         FImg::from_mat(&out)
     };
-    let (da, db) = (dist(&ava)?, dist(&bva)?);
-    let wa_q = FImg { w: qw, h: qh, d: da.d.iter().zip(&db.d).map(|(a, b)| a / (a + b).max(1e-6)).collect() };
-    drop((da, db));
-    let mut rgb = argb;
-    let used: Vec<bool> = ava.iter().zip(&bva).map(|(a, b)| *a && *b).collect();
-    rgb.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
-        for (x, px) in row.iter_mut().enumerate() {
-            let i = y * w + x;
-            if !used[i] {
-                continue;
-            }
-            let (lx, ly) = (x as f32, y as f32);
-            let wa = bilerp(&wa_q, lx, ly, 4.0, 2.0);
-            let c = bilerp(&cs, lx, ly, 2.0, 0.5);
-            let wr = bilerp(&ss, lx, ly, 2.0, 0.5) + (1.0 - c) * wa;
-            let (fx, fy) = ((o.x + x as i32) as f32, (o.y + y as i32) as f32);
-            let (ba, bb) = (bga.at(fx, fy), bgb.at(fx, fy));
-            for ch in 0..3 {
-                let bg = wa * ba[ch] + (1.0 - wa) * bb[ch];
-                let ra = (px[ch] / ba[ch]).clamp(0.0, 1.0);
-                let rb = (brgb[i][ch] / bb[ch]).clamp(0.0, 1.0);
-                px[ch] = bg * (wr * ra + (1.0 - wr) * rb);
-            }
-        }
-    });
-    drop(brgb);
-    let blend = OverlapBlend { rect: o, rgb, used };
+    let (da, db) = (dist(&an.fixed_valid)?, dist(&an.moving_valid)?);
+    // Quarter-size node (i, j) sits at crop pixel (4i + 2, 4j + 2).
+    let weights = Grid4 {
+        origin: [o.x as f32 + 2.0, o.y as f32 + 2.0],
+        cell: 4.0,
+        w: qw,
+        h: qh,
+        d: (0..qw * qh)
+            .map(|q| {
+                let (lx, ly) = ((q % qw) as f32 * 4.0 + 2.0, (q / qw) as f32 * 4.0 + 2.0);
+                let wa = da.d[q] / (da.d[q] + db.d[q]).max(1e-6);
+                [wa, bilerp(&cs, lx, ly, 2.0, 0.5), bilerp(&ss, lx, ly, 2.0, 0.5), 0.0]
+            })
+            .collect(),
+    };
+    drop((da, db, cs, ss, an));
+    let blend = Blend { rect: o, bg_fixed: bga, bg_moving: bgb, weights };
 
+    // ---- the result: one pass over the canvas (on the GPU when there is one)
     step(progress, 0.85, "Rendering")?;
     let depth = fixed.pixels.depth().max(moving.pixels.depth());
-    let merged = render_merged(fixed, moving, &map, &blend, canvas, depth);
+    let merged = render(Some(fixed), moving, &map, Some(&blend), canvas, depth);
     drop(blend);
     let warped = opt.want_warped.then(|| {
         let r = warped_area.intersect(&canvas);

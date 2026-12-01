@@ -19,6 +19,8 @@ use imged_core::{io, Depth, Document};
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let flags: Vec<&String> = args.iter().filter(|a| a.starts_with("--")).collect();
+    // --warped=PATH also saves the moving photo warped into place.
+    let warped_path = flags.iter().find_map(|f| f.strip_prefix("--warped="));
     let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
     if pos.len() != 7 {
         return Err("usage: stitch fixed moving FX FY MX MY out.png [--prefer-upper] [--projection] [--cpu]".into());
@@ -56,9 +58,13 @@ fn main() -> Result<(), String> {
         al.residual,
         al.field.max_abs()
     );
-    let opt = MergeOptions { prefer_upper: flags.iter().any(|f| *f == "--prefer-upper"), fixed_on_top: true, want_warped: false };
+    let opt = MergeOptions { prefer_upper: flags.iter().any(|f| *f == "--prefer-upper"), fixed_on_top: true, want_warped: warped_path.is_some() };
     let out = stitch::merge(source(&fixed), source(&moving), &al, opt, &progress)?;
     println!("merged {}x{}, {} conflicting regions, {:.1}s", out.merged_rect.w, out.merged_rect.h, out.conflicts, t.elapsed().as_secs_f32());
+    if let (Some(p), Some((px, _))) = (warped_path, &out.warped) {
+        let doc = Document::from_pixels(px.clone(), "warped");
+        io::save(Path::new(p), &flatten(&doc), px.depth().min(Depth::U16), [0.0; 4])?;
+    }
     let depth = out.merged.depth().min(Depth::U16);
     let doc = Document::from_pixels(out.merged, "stitched");
     io::save(Path::new(pos[6]), &flatten(&doc), depth, [0.0; 4])?;
