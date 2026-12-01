@@ -543,13 +543,12 @@ pub struct StitchApply {
     pub merged: Arc<Pixels>,
     /// Canvas position of the merged layer.
     pub merged_offset: (i32, i32),
-    /// The moving layer warped into place (canvas position), kept hidden
-    /// with the fixed layer when `Some`; otherwise both sources are removed.
-    pub warped: Option<(Arc<Pixels>, (i32, i32))>,
+    /// Keep both photos, unchanged and hidden; otherwise they are removed.
+    pub keep_sources: bool,
 }
 
-/// Adds the stitched layer above the two sources, hides (or removes) them and
-/// grows the canvas to fit. One undo step.
+/// Adds the stitched layer above the two photos, hides (or removes) them,
+/// leaving their pixels as they are, and fits the canvas. One undo step.
 pub fn apply(doc: &mut Document, a: &StitchApply) -> bool {
     let (Some(fi), Some(mi)) = (doc.index_of(a.fixed), doc.index_of(a.moving)) else {
         return false;
@@ -560,19 +559,12 @@ pub fn apply(doc: &mut Document, a: &StitchApply) -> bool {
         let mut l = Layer::new(id, "Stitched", (*a.merged).clone(), a.merged_offset);
         l.group = d.layers[top].group;
         d.layers.insert(top + 1, l);
-        match &a.warped {
-            Some((px, off)) => {
-                if let Some(m) = d.layer_mut(a.moving) {
-                    m.pixels = px.clone();
-                    m.offset = *off;
-                    m.object = None;
-                    m.visible = false;
-                }
-                if let Some(f) = d.layer_mut(a.fixed) {
-                    f.visible = false;
-                }
+        if a.keep_sources {
+            for l in d.layers.iter_mut().filter(|l| l.id == a.fixed || l.id == a.moving) {
+                l.visible = false;
             }
-            None => d.layers.retain(|l| l.id != a.fixed && l.id != a.moving),
+        } else {
+            d.layers.retain(|l| l.id != a.fixed && l.id != a.moving);
         }
         d.active = id;
         d.selected.retain(|s| *s != a.fixed && *s != a.moving);
@@ -646,7 +638,7 @@ mod tests {
             moving: b,
             merged: Arc::new(Pixels::filled(crate::Depth::U8, 25, 10, [1.0; 4])),
             merged_offset: (-5, 0),
-            warped: Some((Arc::new(Pixels::new(crate::Depth::U8, 12, 10)), (8, 0))),
+            keep_sources: true,
         };
         assert!(apply(&mut doc, &ap));
         assert_eq!((doc.width, doc.height), (25, 10));
@@ -655,7 +647,9 @@ mod tests {
         assert_eq!(top.name, "Stitched");
         assert_eq!(top.offset, (0, 0));
         assert!(!doc.layer(a).unwrap().visible && !doc.layer(b).unwrap().visible);
-        assert_eq!(doc.layer(b).unwrap().offset, (13, 0));
+        // The photos are untouched, only moved with the canvas.
+        assert_eq!(doc.layer(b).unwrap().offset, (5, 0));
+        assert_eq!(doc.layer(b).unwrap().pixels.width(), 10);
         doc.undo();
         assert_eq!(doc.layers.len(), 2);
         assert_eq!(doc.width, 10);

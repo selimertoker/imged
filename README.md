@@ -198,10 +198,12 @@ tiled too. With layers ticked, only those (and the active one) are tiled,
 starting from their top-left corner, and the canvas only grows if needed.
 
 **Stitching photos.** For photos of a whiteboard taken in parts, from
-different angles (camera turned up to about 30°). Open the photos as layers
-and **Tile** them (or hide the top one) so you can see both, pick the Stitch
-tool (J), click a letter or symbol on the photo that should stay in place,
-then the same letter on the other photo (right click takes a click back).
+different angles (camera turned up to about 30°). Open the photos as layers,
+pick the Stitch tool (J), click a letter or symbol on the photo that should
+stay in place, then the same letter on the other photo (right click takes a
+click back). After the first click that photo is hidden until the second
+one, so with the photos on top of each other the second click reaches the
+one underneath (or **Tile** them to see both side by side).
 Starting from that pair, imged searches the rotation and scale between the
 two clicks, then matches the letters around them, ring by ring outward, so
 repeated letters and empty board don't confuse it. The matched points are
@@ -222,9 +224,9 @@ stitch more than two.
   area is aligned and kept, so the board and wall, which did not move with
   the document, are left out. It is outlined in yellow after aligning.
 * The result is a new layer, **Stitched**, above the photos. With **Keep the
-  photos as hidden layers** (default) the photos stay, hidden, with the
-  second one warped into place for touch-ups; otherwise they are removed. The
-  canvas is fitted to the visible layers. It is one undo step.
+  photos as hidden layers** (default) the photos stay exactly as they were,
+  hidden; otherwise they are removed. The canvas is fitted to the visible
+  layers. It is one undo step.
 * With a GPU, the warping and the final render run there (a compute shader
   reading the layers' textures), and matching and the lighting estimate
   use the layers' proxies, so no full-size copy is scaled down on the CPU.

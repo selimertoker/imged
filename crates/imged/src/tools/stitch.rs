@@ -68,6 +68,9 @@ pub struct StitchTool {
     aligned: Option<Aligned>,
     /// The layer the pointer is over (for the status bar).
     hover: Option<String>,
+    /// The first clicked layer, hidden by the tool so the second click
+    /// reaches the layer under it; shown again after the second click.
+    hidden: Option<LayerId>,
 }
 
 impl Default for StitchTool {
@@ -81,6 +84,7 @@ impl Default for StitchTool {
             job: None,
             aligned: None,
             hover: None,
+            hidden: None,
         }
     }
 }
@@ -97,10 +101,30 @@ fn layer_at(doc: &Document, p: Vec2) -> Option<LayerId> {
 }
 
 impl StitchTool {
-    fn reset(&mut self) {
+    fn reset(&mut self, doc: &mut Document) {
         self.picks.clear();
         self.job = None;
         self.aligned = None;
+        self.show_hidden(doc);
+    }
+
+    /// Hides the first clicked layer (if visible), so the next click reaches
+    /// the layer under it. Visibility isn't part of the undo history.
+    fn hide(&mut self, doc: &mut Document, id: LayerId) {
+        self.show_hidden(doc);
+        if doc.layer(id).is_some_and(|l| l.visible) {
+            doc.toggle_visible(id);
+            self.hidden = Some(id);
+        }
+    }
+
+    /// Shows the layer [`StitchTool::hide`] hid, unless it is gone or was shown already.
+    fn show_hidden(&mut self, doc: &mut Document) {
+        if let Some(id) = self.hidden.take() {
+            if doc.layer(id).is_some_and(|l| !l.visible) {
+                doc.toggle_visible(id);
+            }
+        }
     }
 
     fn busy(&self) -> bool {
@@ -143,7 +167,7 @@ impl StitchTool {
     fn start_align(&mut self, ctx: &mut ToolCtx) {
         let [a, b] = [self.picks[0], self.picks[1]];
         let (Some(fixed), Some(moving)) = (Self::pixels(ctx.doc, a.layer), Self::pixels(ctx.doc, b.layer)) else {
-            self.reset();
+            self.reset(ctx.doc);
             return;
         };
         self.aligned = None;
@@ -168,7 +192,7 @@ impl StitchTool {
         }
         let (fixed, moving) = al.sources.clone();
         let (fi, mi) = (ctx.doc.index_of(fid).unwrap_or(0), ctx.doc.index_of(mid).unwrap_or(0));
-        let opt = MergeOptions { prefer_upper: self.prefer_upper, fixed_on_top: fi > mi, want_warped: self.keep_sources };
+        let opt = MergeOptions { prefer_upper: self.prefer_upper, fixed_on_top: fi > mi, want_warped: false };
         let al = al.al.clone();
         // The pixels are the ones aligned (unchanged since, checked above), so
         // nothing is pending for them beyond what align already uploaded.
@@ -229,7 +253,7 @@ impl StitchTool {
                     moving: mid,
                     merged_offset: at(out.merged_rect),
                     merged: Arc::new(out.merged),
-                    warped: out.warped.map(|(px, r)| (Arc::new(px), at(r))),
+                    keep_sources: self.keep_sources,
                 };
                 if ctx.exec(Command::Stitch(apply)) == Some(imged_core::command::Outcome::Changed) {
                     ctx.status.info(match out.conflicts {
@@ -293,14 +317,14 @@ impl Tool for StitchTool {
                 "Where the photos disagree (something was written or erased in between), take the layer that is higher in the layer list.\nOff: take the layer that has ink there.",
             );
             ui.checkbox(&mut self.keep_sources, "Keep the photos as hidden layers")
-                .on_hover_text("The second photo is kept warped into place, for touching up the result by hand");
+                .on_hover_text("The photos stay as they are, hidden under the stitched layer. Off: they are removed.");
             ui.checkbox(&mut self.auto_apply, "Stitch right after aligning").on_hover_text("Off: check the matched points first, then press Stitch (Enter)");
         });
 
         let name = |id: LayerId| ctx.doc.layer(id).map(|l| l.name.clone()).unwrap_or_default();
         match self.picks.len() {
-            0 => ui.label("1. Click a letter or symbol on the layer that stays in place."),
-            1 => ui.label(format!("2. Click the same letter on the other layer (1: {}).", name(self.picks[0].layer))),
+            0 => ui.label("1. Click a letter or symbol on the photo that stays in place."),
+            1 => ui.label(format!("2. Click the same letter on the other photo (1: {}, hidden for now).", name(self.picks[0].layer))),
             _ => ui.label(format!("1: {}\n2: {} (aligned onto 1)", name(self.picks[0].layer), name(self.picks[1].layer))),
         };
         if let Some(job) = &self.job {
@@ -328,7 +352,7 @@ impl Tool for StitchTool {
                 self.start_align(ctx);
             }
             if ui.add_enabled(!self.picks.is_empty() || busy, egui::Button::new("Reset")).on_hover_text("Esc").clicked() {
-                self.reset();
+                self.reset(ctx.doc);
             }
         });
     }
@@ -349,6 +373,14 @@ impl Tool for StitchTool {
         if ev.button == Button::Secondary {
             self.picks.pop();
             self.aligned = None;
+            // Back to one mark: hide its layer again for the next click.
+            match self.picks.first() {
+                Some(p) => {
+                    let id = p.layer;
+                    self.hide(ctx.doc, id);
+                }
+                None => self.show_hidden(ctx.doc),
+            }
             return;
         }
         let Some(id) = layer_at(ctx.doc, ev.raw) else {
@@ -356,16 +388,21 @@ impl Tool for StitchTool {
             return;
         };
         if self.picks.len() >= 2 {
-            self.reset();
+            self.reset(ctx.doc);
         }
         if self.picks.first().is_some_and(|p| p.layer == id) {
-            ctx.status.error("That is the same layer: click the same letter on the other photo (hide or move layers to reach it)");
+            ctx.status.error("That is the same photo: click the same letter on the other photo");
             return;
         }
         let l = ctx.doc.layer(id).unwrap();
         let local = [ev.raw.x - l.offset.0 as f32 - 0.5, ev.raw.y - l.offset.1 as f32 - 0.5];
         self.picks.push(Pick { layer: id, canvas: ev.raw, local });
+        if self.picks.len() == 1 {
+            self.hide(ctx.doc, id);
+        }
         if self.picks.len() == 2 {
+            // Both photos visible again, to check the matched points.
+            self.show_hidden(ctx.doc);
             if stitch::AVAILABLE {
                 self.start_align(ctx);
             } else {
@@ -404,8 +441,8 @@ impl Tool for StitchTool {
         }
     }
 
-    fn cancel(&mut self, _ctx: &mut ToolCtx) {
-        self.reset();
+    fn cancel(&mut self, ctx: &mut ToolCtx) {
+        self.reset(ctx.doc);
     }
 
     fn commit(&mut self, ctx: &mut ToolCtx) {
@@ -415,8 +452,14 @@ impl Tool for StitchTool {
     }
 
     /// Keep the clicks and any running job when switching tools (to hide or
-    /// move a layer in between); Esc or Reset clears them.
-    fn deactivate(&mut self, _ctx: &mut ToolCtx) {}
+    /// move a layer in between); Esc or Reset clears them. A single mark is
+    /// dropped, so the layer hidden for it is shown again.
+    fn deactivate(&mut self, ctx: &mut ToolCtx) {
+        if self.picks.len() == 1 {
+            self.picks.clear();
+        }
+        self.show_hidden(ctx.doc);
+    }
 
     fn status(&self) -> Option<String> {
         if let Some(job) = &self.job {

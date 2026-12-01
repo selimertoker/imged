@@ -135,7 +135,7 @@ impl ToolKind {
             ToolKind::Tilt => "Drag an edge handle to tilt in 3D around the opposite edge.",
             ToolKind::Shear => "Drag an edge handle along the edge to slant.",
             ToolKind::Stitch => {
-                "Click a letter on the photo that stays put, then the same letter on the other photo. They are aligned and merged into a new layer. Right click undoes a click."
+                "Click a letter on the photo that stays put (it is hidden meanwhile), then the same letter on the other photo. They are merged into a new layer; the photos stay as they are, hidden. Right click undoes a click."
             }
         }
     }
