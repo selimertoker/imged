@@ -3,7 +3,7 @@
 //!
 //! ```sh
 //! cargo run --release -p imged-gpu --features stitch --example stitch -- \
-//!     fixed.jpg moving.jpg FX FY MX MY out.png [--prefer-upper] [--projection] [--cpu]
+//!     fixed.jpg moving.jpg FX FY MX MY out.png [--prefer-upper] [--projection] [--presentation] [--cpu]
 //! ```
 //! (FX, FY) and (MX, MY) are numbers: the pixel position of the same letter
 //! on each photo (an image viewer, or imged's status bar, shows them).
@@ -23,7 +23,7 @@ fn main() -> Result<(), String> {
     let warped_path = flags.iter().find_map(|f| f.strip_prefix("--warped="));
     let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
     if pos.len() != 7 {
-        return Err("usage: stitch fixed moving FX FY MX MY out.png [--prefer-upper] [--projection] [--cpu]".into());
+        return Err("usage: stitch fixed moving FX FY MX MY out.png [--prefer-upper] [--projection] [--presentation] [--cpu]".into());
     }
     if !flags.iter().any(|f| *f == "--cpu") {
         match imged_gpu::Gpu::headless() {
@@ -43,7 +43,8 @@ fn main() -> Result<(), String> {
     let fixed = Arc::new(io::load(Path::new(pos[0]))?.pixels);
     let moving = Arc::new(io::load(Path::new(pos[1]))?.pixels);
     println!("loaded {}x{} and {}x{} in {:.1}s", fixed.width(), fixed.height(), moving.width(), moving.height(), t.elapsed().as_secs_f32());
-    let mode = if flags.iter().any(|f| *f == "--projection") { StitchMode::Projection } else { StitchMode::Board };
+    let presentation = flags.iter().any(|f| *f == "--presentation");
+    let mode = if presentation || flags.iter().any(|f| *f == "--projection") { StitchMode::Projection } else { StitchMode::Board };
     let progress = |f: f32, s: &str| {
         println!("  [{:3.0}%] {s} ({:.1}s)", f * 100.0, t.elapsed().as_secs_f32());
         true
@@ -58,7 +59,7 @@ fn main() -> Result<(), String> {
         al.residual,
         al.field.max_abs()
     );
-    let opt = MergeOptions { prefer_upper: flags.iter().any(|f| *f == "--prefer-upper"), fixed_on_top: true, want_warped: warped_path.is_some() };
+    let opt = MergeOptions { prefer_upper: flags.iter().any(|f| *f == "--prefer-upper"), fixed_on_top: true, want_warped: warped_path.is_some(), presentation };
     let out = stitch::merge(source(&fixed), source(&moving), &al, opt, &progress)?;
     println!("merged {}x{}, {} conflicting regions, {:.1}s", out.merged_rect.w, out.merged_rect.h, out.conflicts, t.elapsed().as_secs_f32());
     if let (Some(p), Some((px, _))) = (warped_path, &out.warped) {

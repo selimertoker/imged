@@ -149,6 +149,13 @@ pub struct MergeOptions {
     pub fixed_on_top: bool,
     /// Also return the moving layer warped into place (to keep it as a layer).
     pub want_warped: bool,
+    /// Experimental, for a projected document (projection alignment): a
+    /// presentation scrolled between the photos. Each point of the overlap
+    /// comes from the photo where it is farther from the edge of the screen,
+    /// so the window frame, title bar and scroll bars of one photo don't show
+    /// inside the document of the other; the area around the document is
+    /// filled with its background color.
+    pub presentation: bool,
 }
 
 /// Result of [`merge`]. Rectangles are in fixed-layer coordinates.
@@ -734,7 +741,7 @@ mod tests {
             let (x, y) = (850 - out.merged_rect.x, 520 - out.merged_rect.y);
             out.merged.get(x as u32, y as u32)[0]
         };
-        let opt = MergeOptions { prefer_upper: false, fixed_on_top: true, want_warped: true };
+        let opt = MergeOptions { prefer_upper: false, fixed_on_top: true, want_warped: true, presentation: false };
         let ink = merge(source(&fixed), source(&moving), &al, opt, &none).unwrap();
         assert!(ink.conflicts >= 1);
         assert!(at(&ink) < 0.3, "new ink kept: {}", at(&ink));
@@ -779,9 +786,61 @@ mod tests {
             let want = (sx as f32, sy as f32 + 270.0);
             assert!((p[0] - want.0).hypot(p[1] - want.1) < 2.0, "({sx},{sy}) -> {p:?}, want {want:?}");
         }
-        let out = merge(source(&fixed), source(&moving), &al, MergeOptions { prefer_upper: false, fixed_on_top: true, want_warped: false }, &none).unwrap();
+        let out = merge(source(&fixed), source(&moving), &al, MergeOptions { prefer_upper: false, fixed_on_top: true, want_warped: false, presentation: false }, &none).unwrap();
         // Only the projected document is kept: about 900 wide, 700 + 270 tall.
         let r = out.merged_rect;
         assert!((880..=960).contains(&r.w) && (940..=1020).contains(&r.h), "{r:?}");
+    }
+
+    #[test]
+    fn presentation_leaves_out_the_other_screen_frame() {
+        // A scrolled document with a title bar that stays at the top of the screen.
+        let doc = board(1000, 1400);
+        let (ox, oy, sc) = (150.0f64, 100.0f64, 0.9f64);
+        let scene = |sx: f64, sy: f64, scroll: f64| -> Px {
+            let (lx, ly) = (sx - ox, sy - oy);
+            if (0.0..900.0).contains(&lx) && (0.0..700.0).contains(&ly) {
+                // Its "text": thin strokes, like the letters of a window title.
+                if (450.0..850.0).contains(&lx) && (14.0..34.0).contains(&ly) && (lx as i32 % 14 < 3 || (ly as i32 - 23).abs() < 2) {
+                    return [0.15, 0.15, 0.2, 1.0];
+                }
+                doc.sample_bilinear((lx / sc) as f32 + 0.5, (ly / sc + scroll) as f32 + 0.5)
+            } else {
+                [0.3, 0.28, 0.25, 1.0]
+            }
+        };
+        let a = 2f64.to_radians();
+        let cam = Homography([a.cos(), -a.sin(), 20.0, a.sin(), a.cos(), -10.0, 0.0, 0.0, 1.0]);
+        let cam_inv = cam.inverse().unwrap();
+        let fixed = Arc::new(Pixels::U8(Buffer::from_fn(1200, 900, |x, y| scene(x as f64, y as f64, 0.0))));
+        let moving = Arc::new(Pixels::U8(Buffer::from_fn(1200, 900, |x, y| {
+            let (sx, sy) = cam_inv.project(x as f64, y as f64).unwrap();
+            scene(sx, sy, 300.0)
+        })));
+        let (mx, my) = cam.project(600.0, 235.0).unwrap();
+        let none = |_: f32, _: &str| true;
+        let al = align(source(&fixed), source(&moving), [600.0, 505.0], [mx as f32, my as f32], StitchMode::Projection, &none).unwrap();
+        let opt = MergeOptions { prefer_upper: false, fixed_on_top: true, want_warped: false, presentation: true };
+        // The second photo's title bar lands at scene y 384..404 on the first.
+        let bar_diff = |out: &StitchOutput| {
+            let r = out.merged_rect;
+            let (mut d, mut n) = (0.0, 0.0);
+            for y in 382..406 {
+                for x in 620..980 {
+                    let (o, f) = (out.merged.get((x - r.x) as u32, (y - r.y) as u32), fixed.get(x as u32, y as u32));
+                    d += (0..3).map(|c| (o[c] - f[c]).abs()).sum::<f32>() / 3.0;
+                    n += 1.0;
+                }
+            }
+            d / n
+        };
+        let out = merge(source(&fixed), source(&moving), &al, opt, &none).unwrap();
+        assert!(bar_diff(&out) < 0.03, "title bar shows: {}", bar_diff(&out));
+        // The area around the document is its background, not the wall.
+        let c = out.merged.get(0, out.merged.height() - 1);
+        assert!(c[3] == 1.0 && c[0] > 0.8, "{c:?}");
+        // Without presentation mode the bar does show (the test means something).
+        let plain = merge(source(&fixed), source(&moving), &al, MergeOptions { presentation: false, ..opt }, &none).unwrap();
+        assert!(bar_diff(&plain) > 0.05, "{}", bar_diff(&plain));
     }
 }

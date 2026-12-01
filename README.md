@@ -223,6 +223,14 @@ stitch more than two.
   between the photos: click inside the projected (brightest) area. Only that
   area is aligned and kept, so the board and wall, which did not move with
   the document, are left out. It is outlined in yellow after aligning.
+* **Presentation (experimental)** (uses projection alignment) is for slides
+  or a document scrolled between the photos, where the window around it
+  (title bar, scroll bars, the taskbar) stays put on the screen. In the
+  overlap, each point comes from the photo where it is farther from the
+  edge the document was scrolled past, so one photo's title bar or taskbar
+  doesn't cover the other's document; writing that only one photo has
+  still wins, unless it hugs such an edge. The area around the document is
+  filled with its background color instead of the wall.
 * The result is a new layer, **Stitched**, above the photos. With **Keep the
   photos as hidden layers** (default) the photos stay exactly as they were,
   hidden; otherwise they are removed. The canvas is fitted to the visible
@@ -236,7 +244,7 @@ stitch more than two.
 * The same code runs from the command line, on the GPU if there is one
   (`--cpu` to compare): `cargo run --release -p imged-gpu --features stitch
   --example stitch -- fixed.png moving.png FX FY MX MY out.png
-  [--prefer-upper] [--projection] [--cpu]`.
+  [--prefer-upper] [--projection] [--presentation] [--cpu]`.
 
 **ImageMagick.** **Layer → Edit with ImageMagick…** (or **Image → …** for
 the whole image) saves the active layer and the ticked ones (or the

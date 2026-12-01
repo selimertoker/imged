@@ -61,6 +61,8 @@ pub struct StitchTool {
     picks: Vec<Pick>,
     mode: StitchMode,
     prefer_upper: bool,
+    /// Experimental: a scrolled presentation (implies projection alignment).
+    presentation: bool,
     keep_sources: bool,
     /// Merge as soon as the layers are aligned.
     auto_apply: bool,
@@ -80,6 +82,7 @@ impl Default for StitchTool {
             picks: Vec::new(),
             mode: StitchMode::Board,
             prefer_upper: false,
+            presentation: false,
             keep_sources: true,
             auto_apply: false,
             job: None,
@@ -193,7 +196,7 @@ impl StitchTool {
         }
         let (fixed, moving) = al.sources.clone();
         let (fi, mi) = (ctx.doc.index_of(fid).unwrap_or(0), ctx.doc.index_of(mid).unwrap_or(0));
-        let opt = MergeOptions { prefer_upper: self.prefer_upper, fixed_on_top: fi > mi, want_warped: false };
+        let opt = MergeOptions { prefer_upper: self.prefer_upper, fixed_on_top: fi > mi, want_warped: false, presentation: self.presentation && self.mode == StitchMode::Projection };
         let al = al.al.clone();
         // The pixels are the ones aligned (unchanged since, checked above), so
         // nothing is pending for them beyond what align already uploaded.
@@ -315,8 +318,25 @@ impl Tool for StitchTool {
                     .changed();
                 if changed {
                     self.aligned = None;
+                    if self.mode == StitchMode::Board {
+                        self.presentation = false;
+                    }
                 }
             });
+            if ui
+                .checkbox(&mut self.presentation, "Presentation (experimental)")
+                .on_hover_text(
+                    "A presentation or document scrolled between the photos (projection alignment): the window frame, title bar, \
+                     scroll bars and taskbar of one photo are left out where they would cover the document of the other, \
+                     and the area around the document is filled with its background color.",
+                )
+                .changed()
+                && self.presentation
+                && self.mode != StitchMode::Projection
+            {
+                self.mode = StitchMode::Projection;
+                self.aligned = None;
+            }
             ui.checkbox(&mut self.prefer_upper, "Prefer upper layer where they differ").on_hover_text(
                 "Where the photos disagree (something was written or erased in between), take the layer that is higher in the layer list.\nOff: take the layer that has ink there.",
             );
@@ -474,12 +494,13 @@ impl Tool for StitchTool {
 
     fn sync_prefs(&mut self, p: &mut crate::persist::Prefs, load: bool) {
         p.bool(load, "stitch.prefer_upper", &mut self.prefer_upper);
+        p.bool(load, "stitch.presentation", &mut self.presentation);
         p.bool(load, "stitch.keep_sources", &mut self.keep_sources);
         p.bool(load, "stitch.auto_apply", &mut self.auto_apply);
         let mut projection = self.mode == StitchMode::Projection;
         p.bool(load, "stitch.projection", &mut projection);
         if load {
-            self.mode = if projection { StitchMode::Projection } else { StitchMode::Board };
+            self.mode = if projection || self.presentation { StitchMode::Projection } else { StitchMode::Board };
         }
     }
 }

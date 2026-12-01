@@ -914,7 +914,51 @@ impl Regions {
     }
 }
 
-fn find_regions(an: &Analysis, bga: &Grid4, bgb: &Grid4, o: Rect, k: i32, opt: MergeOptions) -> R<Regions> {
+/// The edges of quad `own` beyond which `other` goes on for at least
+/// `reach` pixels: where the document was scrolled out of `own`'s view.
+/// (Edges that the two screens nearly share are not among them.)
+fn inner_edges(own: &[[f32; 2]; 4], other: &[[f32; 2]; 4], reach: f32) -> Vec<([f32; 2], [f32; 2])> {
+    let c = [own.iter().map(|p| p[0]).sum::<f32>() / 4.0, own.iter().map(|p| p[1]).sum::<f32>() / 4.0];
+    (0..4)
+        .map(|i| (own[i], own[(i + 1) % 4]))
+        .filter(|&(a, b)| {
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let len = (dx * dx + dy * dy).sqrt().max(1e-6);
+            let mut n = [dy / len, -dx / len];
+            let m = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
+            if (m[0] - c[0]) * n[0] + (m[1] - c[1]) * n[1] < 0.0 {
+                n = [-n[0], -n[1]];
+            }
+            let beyond = [0.25f32, 0.5, 0.75]
+                .iter()
+                .filter(|&&t| in_quad(other, a[0] + dx * t + n[0] * reach, a[1] + dy * t + n[1] * reach))
+                .count();
+            beyond >= 2
+        })
+        .collect()
+}
+
+/// Distance from p to the segment ab.
+fn seg_dist(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (dx * dx + dy * dy).max(1e-6)).clamp(0.0, 1.0);
+    let (ex, ey) = (p[0] - a[0] - dx * t, p[1] - a[1] - dy * t);
+    (ex * ex + ey * ey).sqrt()
+}
+
+/// Presentations: distances (half-size pixels) of each half-size pixel to the
+/// edges of each photo's screen that lie inside the other photo's screen
+/// (where the document was scrolled out of view; edges that both screens
+/// share, like the sides when scrolling down, don't count), and how close to
+/// such an edge ink may be before it is taken for part of the screen (a title
+/// bar, a scroll bar, a taskbar) rather than writing.
+struct Edges {
+    fixed: FImg,
+    moving: FImg,
+    margin: f32,
+}
+
+fn find_regions(an: &Analysis, bga: &Grid4, bgb: &Grid4, o: Rect, k: i32, opt: MergeOptions, edges: Option<&Edges>) -> R<Regions> {
     let (hw, hh) = (an.w, an.h);
     let both2: Vec<bool> = an.fixed_valid.iter().zip(&an.moving_valid).map(|(a, b)| *a && *b).collect();
     let (strong, weak) = ((0.70 * 255.0) as u8, (0.88 * 255.0) as u8);
@@ -943,19 +987,34 @@ fn find_regions(an: &Analysis, bga: &Grid4, bgb: &Grid4, o: Rect, k: i32, opt: M
     drop(grown);
     let lab = Img::<i32>::from_mat(&labels)?.d;
     let (mut sum_a, mut sum_b) = (vec![0usize; n], vec![0usize; n]);
+    let (mut edge_a, mut edge_b) = (vec![f32::MAX; n], vec![f32::MAX; n]);
     for i in 0..hw * hh {
         let l = lab[i] as usize;
-        sum_a[l] += (only_a.d[i] != 0) as usize;
-        sum_b[l] += (only_b.d[i] != 0) as usize;
+        let (a, b) = (only_a.d[i] != 0, only_b.d[i] != 0);
+        sum_a[l] += a as usize;
+        sum_b[l] += b as usize;
+        if let Some(e) = edges {
+            if a {
+                edge_a[l] = edge_a[l].min(e.fixed.d[i]);
+            }
+            if b {
+                edge_b[l] = edge_b[l].min(e.moving.d[i]);
+            }
+        }
     }
     let min_px = (k * k / 32).max(4) as usize;
-    let keep: Vec<bool> = (0..n).map(|l| l > 0 && sum_a[l].max(sum_b[l]) >= min_px).collect();
+    // Presentations: ink that only one photo has, close to the edge of its
+    // screen, is the screen itself (title bar, window frame, scroll bar, a
+    // taskbar) rather than writing; it is left to the seam, which takes each
+    // point from the photo where it is farther from the edge.
+    let on_edge = |l: usize| edges.is_some_and(|e| if sum_a[l] >= sum_b[l] { edge_a[l] } else { edge_b[l] } < e.margin);
+    let keep: Vec<bool> = (0..n).map(|l| l > 0 && sum_a[l].max(sum_b[l]) >= min_px && !on_edge(l)).collect();
     let take_a: Vec<bool> = (0..n).map(|l| if opt.prefer_upper { opt.fixed_on_top } else { sum_a[l] >= sum_b[l] }).collect();
     let count = keep.iter().filter(|v| **v).count();
     if std::env::var_os("IMGED_STITCH_DEBUG").is_some() {
-        for l in (0..n).filter(|&l| keep[l]) {
+        for l in (1..n).filter(|&l| sum_a[l].max(sum_b[l]) >= min_px) {
             let st = |c: i32| stats.at_2d::<i32>(l as i32, c).copied().unwrap_or(0);
-            eprintln!("differs: fixed ({}, {}) {}x{} only fixed {} only moving {}", o.x + 2 * st(0), o.y + 2 * st(1), 2 * st(2), 2 * st(3), sum_a[l], sum_b[l]);
+            eprintln!("differs: fixed ({}, {}) {}x{} only fixed {} only moving {} edge {:.0}/{:.0} kept {}", o.x + 2 * st(0), o.y + 2 * st(1), 2 * st(2), 2 * st(3), sum_a[l], sum_b[l], edge_a[l], edge_b[l], keep[l]);
         }
     }
     Ok(Regions { lab, keep, take_a, count })
@@ -1006,7 +1065,7 @@ pub(super) fn merge(fixed: Source, moving: Source, al: &Alignment, opt: MergeOpt
     {
         // Only where both photos show the same thing: ink that is in one
         // photo only would be "matched" to whatever is near it in the other.
-        let differs = find_regions(&an0, &bga, &bgb0, o, k, opt)?.mask();
+        let differs = find_regions(&an0, &bga, &bgb0, o, k, opt, None)?.mask();
         let both2: Vec<bool> = (0..an0.w * an0.h).map(|i| an0.fixed_valid[i] && an0.moving_valid[i] && !differs[i]).collect();
         let a2 = Gray { w: an0.w, h: an0.h, d: an0.fixed_avg.clone() };
         let b2 = Gray { w: an0.w, h: an0.h, d: an0.moving_avg.clone() };
@@ -1021,7 +1080,29 @@ pub(super) fn merge(fixed: Source, moving: Source, al: &Alignment, opt: MergeOpt
     // ---- where the photos disagree (at half size)
     step(progress, 0.65, "Finding differences")?;
     let (hw, hh) = (an.w, an.h);
-    let reg = find_regions(&an, &bga, &bgb, o, k, opt)?;
+    let present = opt.presentation && al.quad_fixed.is_some() && al.quad_moving.is_some();
+    let edges = match (present, al.quad_fixed) {
+        (true, Some(qa)) => {
+            let r = bbox(qa.into_iter()).unwrap_or_default();
+            let reach = 0.1 * r.w.min(r.h) as f32; // a tenth of the screen (fixed-layer pixels)
+            let qb = mq.map(|p| al.forward(p[0], p[1]).unwrap_or(p));
+            let (ia, ib) = (inner_edges(&qa, &qb, reach), inner_edges(&qb, &qa, reach));
+            let grid = |e: &[([f32; 2], [f32; 2])]| FImg {
+                w: hw,
+                h: hh,
+                d: (0..hw * hh)
+                    .into_par_iter()
+                    .map(|i| {
+                        let p = [o.x as f32 + 2.0 * (i % hw) as f32 + 0.5, o.y as f32 + 2.0 * (i / hw) as f32 + 0.5];
+                        e.iter().map(|&(a, b)| seg_dist(p, a, b)).fold(1e9f32, f32::min) / 2.0
+                    })
+                    .collect(),
+            };
+            Some(Edges { fixed: grid(&ia), moving: grid(&ib), margin: reach / 2.0 })
+        }
+        _ => None,
+    };
+    let reg = find_regions(&an, &bga, &bgb, o, k, opt, edges.as_ref())?;
     let conflicts = reg.count;
     let (lab, keep, take_a) = (reg.lab, reg.keep, reg.take_a);
     let creg = FImg { w: hw, h: hh, d: lab.iter().map(|&l| keep[l as usize] as u8 as f32).collect() };
@@ -1040,6 +1121,7 @@ pub(super) fn merge(fixed: Source, moving: Source, al: &Alignment, opt: MergeOpt
         FImg::from_mat(&out)
     };
     let (da, db) = (dist(&an.fixed_valid)?, dist(&an.moving_valid)?);
+    let seam = (k as f32 / 2.0).max(3.0); // half-size pixels
     // Quarter-size node (i, j) sits at crop pixel (4i + 2, 4j + 2).
     let weights = Grid4 {
         origin: [o.x as f32 + 2.0, o.y as f32 + 2.0],
@@ -1049,19 +1131,40 @@ pub(super) fn merge(fixed: Source, moving: Source, al: &Alignment, opt: MergeOpt
         d: (0..qw * qh)
             .map(|q| {
                 let (lx, ly) = ((q % qw) as f32 * 4.0 + 2.0, (q / qw) as f32 * 4.0 + 2.0);
-                let wa = da.d[q] / (da.d[q] + db.d[q]).max(1e-6);
+                let wa = if let Some(e) = &edges {
+                    // A narrow seam where the two are equally far from those
+                    // edges, instead of a fade across the whole overlap.
+                    let (ea, eb) = (bilerp(&e.fixed, lx, ly, 2.0, 0.5), bilerp(&e.moving, lx, ly, 2.0, 0.5));
+                    (0.5 + (ea - eb) / (2.0 * seam)).clamp(0.0, 1.0)
+                } else {
+                    da.d[q] / (da.d[q] + db.d[q]).max(1e-6)
+                };
                 [wa, bilerp(&cs, lx, ly, 2.0, 0.5), bilerp(&ss, lx, ly, 2.0, 0.5), 0.0]
             })
             .collect(),
     };
-    drop((da, db, cs, ss, an));
+    drop((da, db, cs, ss, an, edges));
+    // The document's background (the median of the overlap's), to fill around it.
+    let fill = present.then(|| {
+        let mut c = [0.0f32; 4];
+        for (ch, v) in c.iter_mut().enumerate().take(3) {
+            let mut vals: Vec<f32> = bga.d.iter().map(|p| p[ch]).filter(|v| v.is_finite()).collect();
+            vals.sort_by(f32::total_cmp);
+            *v = vals.get(vals.len() / 2).copied().unwrap_or(1.0);
+        }
+        c[3] = 1.0;
+        c
+    });
     let blend = Blend { rect: o, bg_fixed: bga, bg_moving: bgb, weights };
 
     // ---- the result: one pass over the canvas (on the GPU when there is one)
     step(progress, 0.85, "Rendering")?;
     let depth = fixed.pixels.depth().max(moving.pixels.depth());
-    let merged = render(Some(fixed), moving, &map, Some(&blend), canvas, depth);
+    let mut merged = render(Some(fixed), moving, &map, Some(&blend), canvas, depth);
     drop(blend);
+    if let Some(c) = fill {
+        merged.map_pixels(|p| if p[3] >= 1.0 { p } else { over(p, c) });
+    }
     let warped = opt.want_warped.then(|| {
         let r = warped_area.intersect(&canvas);
         (render_warped(moving, &map, r), r)
