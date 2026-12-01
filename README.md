@@ -201,9 +201,9 @@ starting from their top-left corner, and the canvas only grows if needed.
 different angles (camera turned up to about 30°). Open the photos as layers,
 pick the Stitch tool (J), click a letter or symbol on the photo that should
 stay in place, then the same letter on the other photo (right click takes a
-click back). After the first click that photo is hidden until the second
-one, so with the photos on top of each other the second click reaches the
-one underneath (or **Tile** them to see both side by side).
+click back). The first click hides that photo, so with the photos on top
+of each other the second click reaches the one underneath (or **Tile** them
+to see both side by side); it comes back if the stitch is abandoned.
 Starting from that pair, imged searches the rotation and scale between the
 two clicks, then matches the letters around them, ring by ring outward, so
 repeated letters and empty board don't confuse it. The matched points are

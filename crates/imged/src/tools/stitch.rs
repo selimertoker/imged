@@ -69,7 +69,8 @@ pub struct StitchTool {
     /// The layer the pointer is over (for the status bar).
     hover: Option<String>,
     /// The first clicked layer, hidden by the tool so the second click
-    /// reaches the layer under it; shown again after the second click.
+    /// reaches the layer under it. It stays hidden through stitching (which
+    /// hides both photos) and is shown again if the stitch is abandoned.
     hidden: Option<LayerId>,
 }
 
@@ -255,6 +256,9 @@ impl StitchTool {
                     merged: Arc::new(out.merged),
                     keep_sources: self.keep_sources,
                 };
+                // Shown again before the stitch (which hides both photos), so
+                // undoing the stitch brings both back visible.
+                self.show_hidden(ctx.doc);
                 if ctx.exec(Command::Stitch(apply)) == Some(imged_core::command::Outcome::Changed) {
                     ctx.status.info(match out.conflicts {
                         0 => "Stitched".to_string(),
@@ -324,7 +328,7 @@ impl Tool for StitchTool {
         let name = |id: LayerId| ctx.doc.layer(id).map(|l| l.name.clone()).unwrap_or_default();
         match self.picks.len() {
             0 => ui.label("1. Click a letter or symbol on the photo that stays in place."),
-            1 => ui.label(format!("2. Click the same letter on the other photo (1: {}, hidden for now).", name(self.picks[0].layer))),
+            1 => ui.label(format!("2. Click the same letter on the other photo (1: {}, now hidden).", name(self.picks[0].layer))),
             _ => ui.label(format!("1: {}\n2: {} (aligned onto 1)", name(self.picks[0].layer), name(self.picks[1].layer))),
         };
         if let Some(job) = &self.job {
@@ -401,8 +405,7 @@ impl Tool for StitchTool {
             self.hide(ctx.doc, id);
         }
         if self.picks.len() == 2 {
-            // Both photos visible again, to check the matched points.
-            self.show_hidden(ctx.doc);
+            // The first photo stays hidden (stitching hides both anyway).
             if stitch::AVAILABLE {
                 self.start_align(ctx);
             } else {
