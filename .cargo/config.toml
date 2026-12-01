@@ -1,0 +1,4 @@
+# Build for this machine's CPU (AVX2 etc.). The binaries may not run on
+# older CPUs; remove this to build portable ones.
+[build]
+rustflags = ["-C", "target-cpu=native"]
