@@ -1,19 +1,135 @@
-//! Photo stitching on the GPU (stitch.wgsl), for imged-core's accelerator
-//! hooks: the warp and final render (`imged_core::accel::StitchWarp`) and
-//! the overlap analysis (`StitchAnalyze`).
+//! Stitching on the GPU (stitch.wgsl): the warp and final render
+//! ([`StitchWarp`]) and the overlap analysis ([`StitchAnalyze`]). Each has a
+//! CPU version it must match ([`crate::render_cpu`], [`crate::analyze_cpu`]),
+//! which runs when there is no GPU, or when the photos are too large for it.
 //!
-//! The layers are read from the store's textures (uploaded only if they
-//! aren't there yet, so in the GUI they usually are). Results come back in
-//! horizontal bands that fit the device's buffer limits, so full-size data
-//! only crosses to the CPU once, as the finished image.
+//! The photos are uploaded once, as textures (imged-gpu's store). Results
+//! come back in horizontal bands that fit the device's buffer limits, so
+//! full-size data only crosses to the CPU once, as the finished image.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 
-use imged_core::accel::{GridField, GridImage, StitchAnalyze, StitchWarp};
-use imged_core::{Buffer, Depth, Pixels};
+use imged_core::{Buffer, Depth, Pixels, Rect};
+use imged_gpu::{key_of, wgpu, Gpu, Store};
 
-use crate::store::{key_of, Store};
+/// A smooth displacement on a grid: node (i, j) at `origin + (i, j)·cell`,
+/// sampled bilinearly, clamped to the edge nodes (see [`crate::Field`]).
+#[derive(Clone, Copy)]
+pub struct GridField<'a> {
+    pub origin: [f32; 2],
+    pub cell: f32,
+    pub w: u32,
+    pub h: u32,
+    pub d: &'a [[f32; 2]],
+}
+
+/// Renders `rect` (fixed-photo coordinates, pixel centers at integers) of
+/// the moving photo warped onto the fixed one, as photo stitching does:
+/// for a fixed-photo point p, `p += flow(p)`, `m = hinv(p − field(p))`, and
+/// the moving photo is sampled bilinearly (premultiplied) at m, transparent
+/// when m is behind the horizon (w ≤ 1e-9) or outside `quad_moving`. With
+/// `fixed`, its pixel (transparent outside `quad_fixed`) is drawn over that
+/// ("over", straight alpha), except where `blend` applies. The result is
+/// straight alpha in `depth`.
+/// See [`crate::render_cpu`] for the reference.
+pub struct StitchWarp<'a> {
+    /// Blend the overlap instead of drawing the fixed photo over it.
+    pub blend: Option<StitchBlend<'a>>,
+    pub moving: &'a Arc<Pixels>,
+    pub fixed: Option<&'a Arc<Pixels>>,
+    pub hinv: [f64; 9],
+    pub field: GridField<'a>,
+    pub flow: Option<GridField<'a>>,
+    pub quad_moving: Option<[[f32; 2]; 4]>,
+    pub quad_fixed: Option<[[f32; 2]; 4]>,
+    pub rect: Rect,
+    pub depth: Depth,
+}
+
+/// A small 4-channel image on a grid: node (i, j) at `origin + (i, j)·cell`,
+/// sampled bilinearly, clamped to the edge nodes.
+#[derive(Clone, Copy)]
+pub struct GridImage<'a> {
+    pub origin: [f32; 2],
+    pub cell: f32,
+    pub w: u32,
+    pub h: u32,
+    pub d: &'a [[f32; 4]],
+}
+
+/// The overlap blend of [`StitchWarp`]: inside `rect`, where the fixed pixel
+/// a and the warped moving pixel b are both opaque (alpha ≥ 0.99), the
+/// output is, per channel, with `[wa, c, s, _] = weights(p)`,
+/// `wr = s + (1 − c)·wa`, backgrounds `ba = max(bg_fixed(p), 1e-3)` and
+/// `bb = max(bg_moving(p), 1e-3)`:
+/// `(wr·ba + (1 − wr)·bb) · (wr·max(a/ba, 0) + (1 − wr)·max(b/bb, 0))`,
+/// opaque. (wa: feathering toward the fixed photo; c: how much of the point
+/// is in a region where the photos disagree; s: how much of that takes the
+/// fixed photo.)
+#[derive(Clone, Copy)]
+pub struct StitchBlend<'a> {
+    pub rect: Rect,
+    pub bg_fixed: GridImage<'a>,
+    pub bg_moving: GridImage<'a>,
+    pub weights: GridImage<'a>,
+}
+
+/// Photo stitching's analysis of the overlap `warp.rect` (warp has the
+/// fixed photo and no blend): per 2×2 block (half size, row-major,
+/// ⌈w/2⌉ × ⌈h/2⌉), two words, the first for the fixed photo and the second
+/// for the warped moving one: `avg | min << 8 | valid << 16`. For each pixel
+/// of the block inside the rect, its reflectance is the darkest channel
+/// divided by the background (`bg_fixed` / `bg_moving`, at least 1e-3),
+/// clamped to 0..1, or 1 where the pixel isn't opaque (alpha < 0.99); avg
+/// and min are their mean and minimum × 255 (truncated); valid is 1 when
+/// every pixel of the block is opaque. See [`crate::analyze_cpu`].
+pub struct StitchAnalyze<'a> {
+    pub warp: StitchWarp<'a>,
+    pub bg_fixed: GridImage<'a>,
+    pub bg_moving: GridImage<'a>,
+}
+
+/// A GPU and the stitching shaders on it.
+pub struct Stitcher {
+    gpu: Arc<Gpu>,
+    pipe: StitchPipe,
+}
+
+static STITCHER: OnceLock<Stitcher> = OnceLock::new();
+
+/// Starts the GPU, if wgpu finds one that can run the shaders; [`crate::merge`]
+/// uses it from then on. Returns its name. `WGPU_BACKEND`,
+/// `WGPU_ADAPTER_NAME` and `WGPU_POWER_PREF` choose one.
+pub fn init() -> Option<String> {
+    if STITCHER.get().is_none() {
+        STITCHER.set(Stitcher::new(Gpu::headless()?)?).ok();
+    }
+    get().map(|s| s.gpu.adapter().to_string())
+}
+
+pub(crate) fn get() -> Option<&'static Stitcher> {
+    STITCHER.get()
+}
+
+impl Stitcher {
+    pub fn new(gpu: Arc<Gpu>) -> Option<Stitcher> {
+        let pipe = StitchPipe::new(&gpu.device, &gpu.queue, gpu.store().layout())?;
+        Some(Stitcher { gpu, pipe })
+    }
+
+    /// Runs a [`StitchWarp`]; `None` when a photo is too large for a texture.
+    pub fn warp(&self, job: &StitchWarp) -> Option<Pixels> {
+        let textures = StitchPipe::textures(&mut self.gpu.store(), job)?;
+        self.pipe.run(textures, job)
+    }
+
+    /// Runs a [`StitchAnalyze`]; `None` when a photo is too large for a texture.
+    pub fn analyze(&self, job: &StitchAnalyze) -> Option<Vec<u32>> {
+        let textures = StitchPipe::textures(&mut self.gpu.store(), &job.warp)?;
+        self.pipe.run_analyze(textures, job)
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
@@ -103,7 +219,7 @@ struct Inputs {
 }
 
 impl StitchPipe {
-    /// `textures`: the store's layout for a layer texture (`textureLoad`).
+    /// `textures`: the store's layout for a photo texture (`textureLoad`).
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, textures: &wgpu::BindGroupLayout) -> Option<StitchPipe> {
         let limits = device.limits();
         if limits.max_storage_buffers_per_shader_stage < 6 || limits.max_compute_invocations_per_workgroup < 256 {
@@ -154,22 +270,20 @@ impl StitchPipe {
         })
     }
 
-    /// The bind groups of the layers' textures (uploading what isn't there
-    /// yet): moving, fixed (the moving one again without a fixed layer).
-    /// Only this needs the store; the work itself runs without holding it,
-    /// so the GUI's renderer isn't blocked meanwhile.
+    /// The bind groups of the photos' textures (uploading what isn't there
+    /// yet): moving, fixed (the moving one again without a fixed photo).
     pub fn textures(store: &mut Store, job: &StitchWarp) -> Option<(wgpu::BindGroup, wgpu::BindGroup)> {
-        if !store.upload(job.moving.pixels, job.moving.pending) {
+        if !store.upload(job.moving, None) {
             return None;
         }
         if let Some(f) = job.fixed {
-            if !store.upload(f.pixels, f.pending) {
+            if !store.upload(f, None) {
                 return None;
             }
         }
-        let moving = store.get(key_of(job.moving.pixels))?.bind.clone();
+        let moving = store.get(key_of(job.moving))?.bind.clone();
         let fixed = match job.fixed {
-            Some(f) => store.get(key_of(f.pixels))?.bind.clone(),
+            Some(f) => store.get(key_of(f))?.bind.clone(),
             None => moving.clone(),
         };
         Some((moving, fixed))
@@ -206,18 +320,18 @@ impl StitchPipe {
         let (qm01, qm23) = quad(job.quad_moving);
         let (qf01, qf23) = quad(job.quad_fixed);
         let flow = job.flow.as_ref();
-        let (fw, fh) = job.fixed.map_or((0, 0), |f| (f.pixels.width() as i32, f.pixels.height() as i32));
+        let (fw, fh) = job.fixed.map_or((0, 0), |f| (f.width() as i32, f.height() as i32));
         let (pa, sa) = image_params(bga);
         let (pb, sb) = image_params(bgb);
         let (pw, sw) = image_params(wgt);
         let crop = match (bg, blend) {
             (Some(_), _) => job.rect,
             (None, Some(bl)) => bl.rect,
-            _ => imged_core::Rect::default(),
+            _ => Rect::default(),
         };
         let base = Uniforms {
             rect: [job.rect.x, job.rect.y, job.rect.w as i32, 0],
-            sizes: [job.moving.pixels.width() as i32, job.moving.pixels.height() as i32, fw, fh],
+            sizes: [job.moving.width() as i32, job.moving.height() as i32, fw, fh],
             flags: [
                 match job.depth {
                     Depth::U8 => 0,
@@ -322,7 +436,7 @@ impl StitchPipe {
         Some(bytes)
     }
 
-    /// See `imged_core::accel::Accelerator::stitch_warp`; `textures` from [`StitchPipe::textures`].
+    /// [`Stitcher::warp`], with `textures` from [`StitchPipe::textures`].
     pub fn run(&self, textures: (wgpu::BindGroup, wgpu::BindGroup), job: &StitchWarp) -> Option<Pixels> {
         let r = job.rect;
         if r.w == 0 || r.h == 0 {
@@ -342,7 +456,7 @@ impl StitchPipe {
         })
     }
 
-    /// See `imged_core::accel::Accelerator::stitch_analyze`; `textures` from [`StitchPipe::textures`].
+    /// [`Stitcher::analyze`], with `textures` from [`StitchPipe::textures`].
     pub fn run_analyze(&self, textures: (wgpu::BindGroup, wgpu::BindGroup), job: &StitchAnalyze) -> Option<Vec<u32>> {
         let r = job.warp.rect;
         if r.w == 0 || r.h == 0 || job.warp.fixed.is_none() {
@@ -362,9 +476,11 @@ impl StitchPipe {
 mod tests {
     use std::sync::Arc;
 
-    use imged_core::accel::{Source, StitchAnalyze, StitchWarp};
-    use imged_core::ops::stitch::{analyze_cpu, render_cpu, Blend, Field, Grid4, Homography, Mapping};
     use imged_core::{Buffer, Channel, Depth, Pixels, Rect};
+    use imged_gpu::Gpu;
+
+    use super::{StitchAnalyze, StitchBlend, StitchWarp, Stitcher};
+    use crate::{analyze_cpu, render_cpu, Blend, Field, Grid4, Homography, Mapping};
 
     fn photo<T: Channel>(w: u32, h: u32, seed: u32) -> Arc<Pixels> {
         Arc::new(Pixels::from_buffer(Buffer::<T>::from_fn(w, h, |x, y| {
@@ -388,10 +504,6 @@ mod tests {
         Grid4 { origin, cell, w, h, d: (0..w * h).map(|i| f(i % w, i / w)).collect() }
     }
 
-    fn src(p: &Arc<Pixels>) -> Source<'_> {
-        Source { pixels: p, pending: None }
-    }
-
     fn mapping() -> Mapping {
         let a = 0.2f64;
         let h = Homography([1.1 * a.cos(), -1.1 * a.sin(), 40.0, 1.1 * a.sin(), 1.1 * a.cos(), -25.0, 2e-4, -1e-4, 1.0]);
@@ -410,9 +522,8 @@ mod tests {
         (a, b)
     }
 
-    fn gpu() -> Option<Arc<crate::Gpu>> {
-        let g = crate::Gpu::headless()?;
-        g.stitch.is_some().then_some(g)
+    fn gpu() -> Option<Stitcher> {
+        Stitcher::new(Gpu::headless()?)
     }
 
     /// Pixels differing by more than a couple of 8-bit levels may only be a
@@ -432,7 +543,7 @@ mod tests {
     }
 
     /// The GPU warp matches `render_cpu` for every depth, with and without
-    /// the fixed layer, the blend, fields, flow and quads, and across bands.
+    /// the fixed photo, the blend, fields, flow and quads, and across bands.
     #[test]
     fn gpu_stitch_warp_matches_cpu() {
         let Some(gpu) = gpu() else {
@@ -453,16 +564,16 @@ mod tests {
             };
             let cases = [(&map, true, None, 1u64 << 28), (&map, false, None, 60_000), (&plain, true, None, 50_000), (&map, true, Some(&blend), 70_000)];
             for (m, with_fixed, bl, cap) in cases {
-                gpu.stitch.as_ref().unwrap().band_cap.store(cap, std::sync::atomic::Ordering::Relaxed);
+                gpu.pipe.band_cap.store(cap, std::sync::atomic::Ordering::Relaxed);
                 let job = StitchWarp {
-                    blend: bl.map(|b: &Blend| imged_core::accel::StitchBlend {
+                    blend: bl.map(|b: &Blend| StitchBlend {
                         rect: b.rect,
                         bg_fixed: b.bg_fixed.view(),
                         bg_moving: b.bg_moving.view(),
                         weights: b.weights.view(),
                     }),
-                    moving: src(&moving),
-                    fixed: with_fixed.then(|| src(&fixed)),
+                    moving: &moving,
+                    fixed: with_fixed.then_some(&fixed),
                     hinv: m.hinv.0,
                     field: m.field.grid(),
                     flow: m.flow.as_ref().map(Field::grid),
@@ -471,7 +582,7 @@ mod tests {
                     rect,
                     depth,
                 };
-                let got = gpu.stitch_warp(&job).expect("GPU warp");
+                let got = gpu.warp(&job).expect("GPU warp");
                 let want = render_cpu(with_fixed.then_some(&*fixed), &moving, m, bl, rect, depth);
                 assert_close(&got, &want, &format!("{depth:?} fixed={with_fixed} blend={} cap={cap}", bl.is_some()));
             }
@@ -489,12 +600,12 @@ mod tests {
         let (bga, bgb) = backgrounds();
         let (fixed, moving) = (photo::<u8>(300, 210, 1), photo::<u8>(260, 190, 5));
         let rect = Rect::new(3, -5, 157, 121); // odd size: partial blocks
-        gpu.stitch.as_ref().unwrap().band_cap.store(2_000, std::sync::atomic::Ordering::Relaxed);
+        gpu.pipe.band_cap.store(2_000, std::sync::atomic::Ordering::Relaxed);
         let job = StitchAnalyze {
             warp: StitchWarp {
                 blend: None,
-                moving: src(&moving),
-                fixed: Some(src(&fixed)),
+                moving: &moving,
+                fixed: Some(&fixed),
                 hinv: map.hinv.0,
                 field: map.field.grid(),
                 flow: map.flow.as_ref().map(Field::grid),
@@ -506,7 +617,7 @@ mod tests {
             bg_fixed: bga.view(),
             bg_moving: bgb.view(),
         };
-        let got = gpu.stitch_analyze(&job).expect("GPU analysis");
+        let got = gpu.analyze(&job).expect("GPU analysis");
         let want = analyze_cpu(&fixed, &moving, &map, rect, &bga, &bgb);
         assert_eq!(got.len(), want.len());
         let mut bad = 0;

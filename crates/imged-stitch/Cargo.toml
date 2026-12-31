@@ -1,0 +1,28 @@
+[package]
+name = "imged-stitch"
+description = "Stitches two photos of a whiteboard, or of a projected document, into one. A command-line program; imged's Stitch tool runs it."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+imged-core = { path = "../imged-core", default-features = false }
+imged-gpu = { path = "../imged-gpu" }
+# Feature matching and optical flow through the system OpenCV (4.4 or newer,
+# 5.x included, with development files; libclang to build).
+opencv = { version = "0.102", default-features = false, features = ["features2d", "features", "imgproc", "video", "flann"] }
+clap = { version = "4", features = ["derive"] }
+rayon = "1.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Casting pixel data and shader parameters to bytes.
+bytemuck = { version = "1", features = ["derive"] }
+
+[features]
+default = ["heif", "jxl", "avif-decode"]
+# HEIC/HEIF through the system libheif (needs libheif-dev to build).
+heif = ["imged-core/heif"]
+# JPEG XL (pure Rust).
+jxl = ["imged-core/jxl"]
+# Opening AVIF through the system libdav1d (saving it needs nothing).
+avif-decode = ["imged-core/avif-decode"]

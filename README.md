@@ -22,7 +22,8 @@ cargo run --release -p imged -- [image] [more images as layers…]
   command line. The Export dialog has its own path field.
 * Every format the `image` crate supports can be opened and saved (PNG, JPEG,
   GIF, WebP, TIFF, BMP, ICO, TGA, QOI, PNM/PAM, farbfeld, OpenEXR, Radiance
-  HDR, AVIF), plus PFM, HEIC/HEIF and JPEG XL. Opening AVIF needs the system
+  HDR, AVIF), plus PFM, HEIC/HEIF, JPEG XL and NumPy arrays (`.npy`: gray, RGB
+  or RGBA, uncompressed, exact at every depth). Opening AVIF needs the system
   `dav1d` library: build with `--features avif-decode`. Saving AVIF works
   without it.
 * **HEIC/HEIF** goes through the system **libheif** (default `heif` feature):
@@ -41,14 +42,19 @@ cargo run --release -p imged -- [image] [more images as layers…]
   sample type (8/16/32-bit integer, 32/64-bit float, either endianness),
   size, header bytes, row padding, planar storage and row order. A live
   preview and the sizes that fit the file exactly are shown.
-* **Stitching photos** (the Stitch tool) needs the system **OpenCV**
-  development files (4.4 or newer, 5.x included) and **libclang**: build with `--features stitch`, e.g.
-  `cargo run --release -p imged --features stitch`. Packages:
-  `libopencv-dev clang libclang-dev` (Debian/Ubuntu), `opencv-devel clang-devel`
-  (Fedora), `opencv clang` (Arch). Without it the tool is shown but can't run.
+* **Stitching photos** (the Stitch tool) is done by a separate program,
+  **imged-stitch**, so imged itself doesn't need OpenCV. Build it with
+  `cargo build --release -p imged-stitch`: imged finds it next to its own
+  program (so in the same `target/release`), in `PATH`, or in `~/.cargo/bin`
+  (`cargo install --path crates/imged-stitch`). It needs the system **OpenCV**
+  (4.4 or newer, 5.x included) and **dav1d** development files and
+  **libclang**: `libopencv-dev clang libclang-dev libdav1d-dev`
+  (Debian/Ubuntu), `opencv-devel clang-devel libdav1d-devel` (Fedora),
+  `opencv clang dav1d` (Arch), and libheif as above. Without it the Stitch
+  tool says so. It also works on its own, see *imged-stitch*.
 * Run the tests with `cargo test` (the GPU tests use any adapter wgpu
-  finds, software ones included, and are skipped without one). Add
-  `--features imged/stitch` to include the stitching tests.
+  finds, software ones included, and are skipped without one); add
+  `--workspace` to include imged-stitch's.
 
 ## The window
 
@@ -224,7 +230,7 @@ stitch more than two.
   area is aligned and kept, so the board and wall, which did not move with
   the document, are left out. It is outlined in yellow after aligning.
 * **Keep window bars out of the document (experimental)** (a checkbox; turns on
-  Projection; `--presentation` on the command line) is for slides
+  Projection) is for slides
   or a document scrolled between the photos, where the window around it
   (title bar, scroll bars, the taskbar) stays put on the screen. In the
   overlap, each point comes from the photo where it is farther from the
@@ -236,16 +242,42 @@ stitch more than two.
   photos as hidden layers** (default) the photos stay exactly as they were,
   hidden; otherwise they are removed. The canvas is fitted to the visible
   layers. It is one undo step.
-* With a GPU, the warping and the final render run there (a compute shader
-  reading the layers' textures), and matching and the lighting estimate
-  use the layers' proxies, so no full-size copy is scaled down on the CPU.
-  The photos are compared at half size and feathered at quarter size.
-  Everything falls back to the CPU without a GPU (or with **View → GPU
-  filters** off).
-* The same code runs from the command line, on the GPU if there is one
-  (`--cpu` to compare): `cargo run --release -p imged-gpu --features stitch
-  --example stitch -- fixed.png moving.png FX FY MX MY out.png
-  [--prefer-upper] [--projection] [--presentation] [--cpu]`.
+* The work is done by the program below. imged hands it the photos in a
+  private temporary folder, in memory (`/dev/shm`) where there is one,
+  shows its progress, and stops it when you press Esc or Reset. The folder is
+  deleted when it isn't needed any more.
+
+**imged-stitch.** The same stitching from a terminal, without imged:
+
+```sh
+imged-stitch left.jpg right.jpg -p 3470,1630 1965,1775 -o board.png
+```
+
+`-p` gives the pixel position of the same letter on the first and on the
+second photo, as image viewers show it. It opens and saves every format imged
+does, PSD included (`imged-stitch --help` lists them). JPEGs and TIFFs are
+turned the way the camera was held. Formats without transparency get a white
+background.
+
+| Option | |
+|---|---|
+| `--projection` | A projected document, scrolled between the photos |
+| `--presentation` | **Keep window bars out of the document** (experimental; turns on `--projection`) |
+| `--prefer ink`, `first` or `second` | Which photo to show where they differ (default: the one with ink) |
+| `--warped IMAGE` | Also save the second photo as it was fitted onto the first |
+| `--cpu` | Don't use the GPU |
+| `--quiet` | Print only errors |
+
+* `imged-stitch align A B -p … -o ab.json` only aligns, and
+  `imged-stitch merge A B ab.json -o out.png` merges with that, so you can try
+  other merge options without aligning again. imged uses these two, with
+  `--json`, which prints the progress and the result to the standard output,
+  one JSON object per line. Coordinates in the alignment are pixel centers.
+* With a GPU, the warping and the final render run there (a compute shader),
+  otherwise on the CPU, with the same result to within rounding.
+  `WGPU_ADAPTER_NAME` and `WGPU_POWER_PREF` (`high` or `low`) choose a GPU.
+  Matching and the lighting estimate use small copies of the photos; the
+  photos are compared at half size and feathered at quarter size.
 
 **ImageMagick.** **Layer → Edit with ImageMagick…** (or **Image → …** for
 the whole image) saves the active layer and the ticked ones (or the
@@ -484,9 +516,8 @@ crates/
     ops/          filters (incl. filter-layer settings), convolve, transform (layer /
                   image / selection scopes via one piece planner), paint, fill,
                   outline, edges, layout, text, proxy (small copies of layers),
-                  stitch (photo stitching; the OpenCV part is stitch_cv.rs,
-                  behind the `stitch` feature)
-    io.rs         load/save via `image` + a PFM reader/writer
+                  stitch (adding a stitched photo to the document)
+    io.rs         load/save via `image` + a PFM reader/writer;  io/npy.rs  NumPy arrays
     io/psd.rs     PSD projects (ag-psd, raw 16/32-bit channel coding)
     io/raw.rs     headerless raw pixel decoding
     io/heif.rs    HEIC/HEIF through libheif;  io/jxl.rs  JPEG XL
@@ -494,6 +525,11 @@ crates/
     lib.rs        Gpu, proxies and their readback, the accelerator
     store.rs      layer textures (change-tracked uploads), proxies (proxy.wgsl, compute)
     filters.rs, filters.wgsl   compute-shader convolution and resize
+  imged-stitch/ the photo stitching program (needs OpenCV; not built by default)
+    main.rs       the command line;  files.rs  photos and saved alignments
+    lib.rs        types, mapping, CPU rendering;  fit.rs  homography fitting
+    cv.rs         alignment and conflict finding with OpenCV
+    gpu.rs, stitch.wgsl   the warp, blend and comparison as compute shaders
   imged/        egui/eframe GUI (wgpu backend)
     app.rs        layout, input routing, action dispatch
     magick.rs     "Edit with ImageMagick" window and runner
@@ -502,7 +538,8 @@ crates/
     renderer.rs   CanvasRenderer trait, CpuTiledRenderer (512 px tiles, dirty rects)
     renderer_gpu.rs, gpu.wgsl   GpuRenderer: composites the layer textures in a shader;
                   live previews and thumbnails drawn on the GPU
-    tools/        Tool trait + one module per tool; LivePaint previews
+    tools/        Tool trait + one module per tool; LivePaint previews; stitch_run
+                  (runs imged-stitch for the Stitch tool)
     ui/           color, layers, filters panels, dialogs, widgets (painted icons),
                   ants (marching-ants selection outline)
 ```

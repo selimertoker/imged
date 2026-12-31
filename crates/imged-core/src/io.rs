@@ -8,12 +8,14 @@
 //! `avif-decode` cargo feature. AVIF encoding is pure Rust and always on.
 //! HEIC/HEIF goes through the system libheif (`heif` feature, default on);
 //! JPEG XL through pure-Rust crates (`jxl` feature, default on; saving is
-//! lossless).
+//! lossless). NumPy arrays (`.npy`) are raw pixels with a small header: the
+//! fast, exact way to hand images to other programs (see [`npy`]).
 
 #[cfg(feature = "heif")]
 pub mod heif;
 #[cfg(feature = "jxl")]
 pub mod jxl;
+pub mod npy;
 pub mod psd;
 pub mod raw;
 
@@ -22,7 +24,7 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 
 use image::codecs::pnm::{PnmEncoder, PnmSubtype, SampleEncoding};
-use image::{DynamicImage, ImageBuffer, ImageFormat};
+use image::{DynamicImage, ImageBuffer, ImageDecoder, ImageFormat};
 
 use crate::buffer::Buffer;
 use crate::pixel::{Depth, Px};
@@ -47,7 +49,7 @@ fn can_read(f: ImageFormat) -> bool {
 pub fn open_extensions() -> Vec<&'static str> {
     let mut v: Vec<&'static str> =
         ImageFormat::all().filter(|f| can_read(*f)).flat_map(|f| f.extensions_str().iter().copied()).collect();
-    v.push("pfm");
+    v.extend(["pfm", "npy"]);
     v.extend(["psd", "psb"]);
     if cfg!(feature = "heif") {
         v.extend(["heic", "heif", "hif"]);
@@ -74,7 +76,7 @@ pub fn save_extensions() -> Vec<&'static str> {
         .filter(|f| f.writing_enabled())
         .flat_map(|f| f.extensions_str().iter().copied())
         .collect();
-    v.push("pfm");
+    v.extend(["pfm", "npy"]);
     if cfg!(feature = "heif") {
         v.extend(["heic", "heif"]);
     }
@@ -90,7 +92,7 @@ pub fn save_depths(ext: &str) -> &'static [Depth] {
         "png" | "avif" | "pam" => &[Depth::U8, Depth::U16],
         "jxl" if cfg!(feature = "jxl") => &[Depth::U8, Depth::U16],
         "heic" | "heif" if cfg!(feature = "heif") => &[Depth::U8],
-        "tif" | "tiff" => &[Depth::U8, Depth::U16, Depth::F32],
+        "tif" | "tiff" | "npy" => &[Depth::U8, Depth::U16, Depth::F32],
         "ff" => &[Depth::U16],
         "exr" | "hdr" | "pfm" => &[Depth::F32],
         "jpg" | "jpeg" | "bmp" | "webp" | "qoi" | "tga" | "ico" | "gif" | "ppm" | "pgm" | "pbm" | "pnm" => {
@@ -106,6 +108,16 @@ pub fn lacks_alpha(ext: &str) -> bool {
 }
 
 pub fn load(path: &Path) -> Result<Loaded, String> {
+    load_with(path, false)
+}
+
+/// Like [`load`], but turned the way the camera was held (the EXIF
+/// orientation), as image viewers show it. (HEIC and JPEG XL always are.)
+pub fn load_upright(path: &Path) -> Result<Loaded, String> {
+    load_with(path, true)
+}
+
+fn load_with(path: &Path, upright: bool) -> Result<Loaded, String> {
     let ext = extension(path);
     if ext == "pfm" {
         let f = File::open(path).map_err(|e| e.to_string())?;
@@ -117,6 +129,9 @@ pub fn load(path: &Path) -> Result<Loaded, String> {
         let n = File::open(path).and_then(|mut f| std::io::Read::read(&mut f, &mut b)).unwrap_or(0);
         b[..n].to_vec()
     };
+    if ext == "npy" || head.starts_with(npy::MAGIC) {
+        return Ok(Loaded { pixels: npy::load(path)?, linear: false });
+    }
     #[cfg(feature = "jxl")]
     if ext == "jxl" || is_jxl(&head) {
         return Ok(Loaded { pixels: jxl::load(path)?, linear: false });
@@ -135,7 +150,12 @@ pub fn load(path: &Path) -> Result<Loaded, String> {
     }
     let mut reader = reader;
     reader.no_limits();
-    let img = reader.decode().map_err(|e| e.to_string())?;
+    let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
+    let turn = if upright { decoder.orientation().ok() } else { None };
+    let mut img = DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
+    if let Some(turn) = turn {
+        img.apply_orientation(turn);
+    }
     let linear = matches!(ext.as_str(), "exr" | "hdr");
     Ok(Loaded { pixels: from_dynamic(img), linear })
 }
@@ -196,6 +216,10 @@ pub fn effective_depth(ext: &str, depth: Depth) -> Option<Depth> {
 pub fn save(path: &Path, img: &Buffer<f32>, depth: Depth, background: Px) -> Result<Depth, String> {
     let ext = extension(path);
     let depth = effective_depth(&ext, depth).ok_or_else(|| format!("Unsupported file type '.{ext}'"))?;
+    if ext == "npy" {
+        npy::save(path, &Pixels::F32(img.clone()).convert(depth))?;
+        return Ok(depth);
+    }
     let mut img = img.clone();
     if lacks_alpha(&ext) {
         img.map_pixels(|p| crate::pixel::over(p, [background[0], background[1], background[2], 1.0]));

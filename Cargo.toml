@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/imged-core", "crates/imged-gpu", "crates/imged"]
+members = ["crates/imged-core", "crates/imged-gpu", "crates/imged", "crates/imged-stitch"]
+# imged-stitch needs the system OpenCV, so it is only built when asked for
+# (`-p imged-stitch` or `--workspace`).
+default-members = ["crates/imged-core", "crates/imged-gpu", "crates/imged"]
 
 [workspace.package]
 version = "0.1.0"

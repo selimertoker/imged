@@ -2,20 +2,34 @@
 //! or of a projected document); the second layer is aligned onto the first
 //! and the two are merged into a new layer.
 //!
-//! Aligning and merging run on a background thread (a few seconds each for
-//! phone photos); the tool polls them while its options are drawn.
+//! The work is done by a separate program, `imged-stitch` (see
+//! [`super::stitch_run`]), started from a background thread; the tool polls
+//! it while its options are drawn.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, Align2, Color32, FontId, Painter, RichText, Stroke, Ui};
 use imged_core::layer::LayerId;
-use imged_core::ops::stitch::{self, Alignment, MergeOptions, Source, StitchApply, StitchMode, StitchOutput};
+use imged_core::ops::stitch::StitchApply;
 use imged_core::{Command, Document, Pixels, Vec2};
 
+use super::stitch_run::{self, AlignOptions, Alignment, MergeOptions, Merged, Photos, Stop};
 use super::{Button, PointerEvent, PointerKind, Tool, ToolCtx, ToolKind};
 use crate::view::ViewXform;
+
+const NOT_FOUND: &str = "The stitching program, imged-stitch, isn't installed";
+
+/// What to align.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StitchMode {
+    /// Writing on the board: the whole photo is used.
+    Board,
+    /// A document projected onto the board and scrolled between the photos:
+    /// only the projected area is aligned and kept.
+    Projection,
+}
 
 /// A clicked point on a layer.
 #[derive(Clone, Copy, Debug)]
@@ -29,7 +43,7 @@ struct Pick {
 
 enum JobResult {
     Aligned(Result<Alignment, String>),
-    Merged(Result<StitchOutput, String>),
+    Merged(Result<Merged, String>),
 }
 
 struct Job {
@@ -38,23 +52,23 @@ struct Job {
     /// The two layers' ids (fixed, moving) the job works on.
     layers: (LayerId, LayerId),
     /// Their pixels when the job started.
-    sources: (Arc<Pixels>, Arc<Pixels>),
-    cancel: Arc<AtomicBool>,
+    photos: Arc<Photos>,
+    stop: Stop,
 }
 
 impl Drop for Job {
-    /// Dropping a job (Reset, Esc, a new click) stops its thread at the next step.
+    /// Dropping a job (Reset, Esc, a new click) stops the program.
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        self.stop.stop();
     }
 }
 
 struct Aligned {
     fixed: LayerId,
     moving: LayerId,
-    al: Arc<Alignment>,
+    al: Alignment,
     /// The pixels that were aligned; the alignment is dropped if they change.
-    sources: (Arc<Pixels>, Arc<Pixels>),
+    photos: Arc<Photos>,
 }
 
 pub struct StitchTool {
@@ -74,6 +88,8 @@ pub struct StitchTool {
     /// reaches the layer under it. It stays hidden through stitching (which
     /// hides both photos) and is shown again if the stitch is abandoned.
     hidden: Option<LayerId>,
+    /// The stitching program, once found.
+    program: Option<PathBuf>,
 }
 
 impl Default for StitchTool {
@@ -89,6 +105,7 @@ impl Default for StitchTool {
             aligned: None,
             hover: None,
             hidden: None,
+            program: None,
         }
     }
 }
@@ -139,33 +156,41 @@ impl StitchTool {
         doc.layer(id).map(|l| l.pixels.clone())
     }
 
-    /// Whether the layers still have exactly the pixels in `sources`.
-    fn unchanged(doc: &Document, layers: (LayerId, LayerId), sources: &(Arc<Pixels>, Arc<Pixels>)) -> bool {
-        Self::pixels(doc, layers.0).is_some_and(|p| Arc::ptr_eq(&p, &sources.0))
-            && Self::pixels(doc, layers.1).is_some_and(|p| Arc::ptr_eq(&p, &sources.1))
+    /// Whether the layers still have exactly the pixels in `photos`.
+    fn unchanged(doc: &Document, layers: (LayerId, LayerId), photos: &Photos) -> bool {
+        Self::pixels(doc, layers.0).is_some_and(|p| Arc::ptr_eq(&p, &photos.pixels.0))
+            && Self::pixels(doc, layers.1).is_some_and(|p| Arc::ptr_eq(&p, &photos.pixels.1))
+    }
+
+    /// The stitching program; looked for again until it is found (and if it
+    /// is gone).
+    fn program(&mut self) -> Option<PathBuf> {
+        if !self.program.as_ref().is_some_and(|p| p.is_file()) {
+            self.program = stitch_run::find();
+        }
+        self.program.clone()
     }
 
     fn spawn(
         &mut self,
         layers: (LayerId, LayerId),
-        sources: (Arc<Pixels>, Arc<Pixels>),
+        photos: Arc<Photos>,
         label: &str,
-        work: impl FnOnce(&(dyn Fn(f32, &str) -> bool + Sync)) -> JobResult + Send + 'static,
+        work: impl FnOnce(&Photos, &Stop, &dyn Fn(f32, &str)) -> JobResult + Send + 'static,
     ) {
         let (tx, rx) = mpsc::channel();
         let progress = Arc::new(Mutex::new((0.0, label.to_string())));
-        let cancel = Arc::new(AtomicBool::new(false));
-        let (p2, c2) = (progress.clone(), cancel.clone());
+        let stop = Stop::default();
+        let (progress2, stop2, photos2) = (progress.clone(), stop.clone(), photos.clone());
         std::thread::spawn(move || {
-            let report = move |f: f32, s: &str| {
-                if let Ok(mut g) = p2.lock() {
+            let report = |f: f32, s: &str| {
+                if let Ok(mut g) = progress2.lock() {
                     *g = (f, s.to_string());
                 }
-                !c2.load(Ordering::Relaxed)
             };
-            let _ = tx.send(work(&report));
+            let _ = tx.send(work(&photos2, &stop2, &report));
         });
-        self.job = Some(Job { rx, progress, layers, sources, cancel });
+        self.job = Some(Job { rx, progress, layers, photos, stop });
     }
 
     fn start_align(&mut self, ctx: &mut ToolCtx) {
@@ -175,33 +200,42 @@ impl StitchTool {
             return;
         };
         self.aligned = None;
-        let mode = self.mode;
-        // What changed in place since the GPU last saw the layers (so its
-        // textures and proxies are brought up to date).
-        let pending = |id| ctx.doc.layer(id).and_then(|l| l.changes());
-        let (pf, pm) = (pending(a.layer), pending(b.layer));
-        self.spawn((a.layer, b.layer), (fixed.clone(), moving.clone()), "Aligning", move |p| {
-            let (f, m) = (Source { pixels: &fixed, pending: pf }, Source { pixels: &moving, pending: pm });
-            JobResult::Aligned(stitch::align(f, m, a.local, b.local, mode, p))
+        let Some(program) = self.program() else {
+            ctx.status.error(NOT_FOUND);
+            return;
+        };
+        let opt = AlignOptions { projection: self.mode == StitchMode::Projection, points: (a.local, b.local) };
+        self.spawn((a.layer, b.layer), Arc::new(Photos::new(fixed, moving)), "Aligning", move |photos, stop, report| {
+            JobResult::Aligned(stitch_run::align(&program, photos, &opt, stop, report))
         });
     }
 
     fn start_merge(&mut self, ctx: &mut ToolCtx) {
+        let Some(program) = self.program() else {
+            ctx.status.error(NOT_FOUND);
+            return;
+        };
         let Some(al) = &self.aligned else { return };
         let (fid, mid) = (al.fixed, al.moving);
-        if !Self::unchanged(ctx.doc, (fid, mid), &al.sources) {
+        if !Self::unchanged(ctx.doc, (fid, mid), &al.photos) {
             ctx.status.error("A photo changed since it was aligned: click Align again");
             self.aligned = None;
             return;
         }
-        let (fixed, moving) = al.sources.clone();
-        let (fi, mi) = (ctx.doc.index_of(fid).unwrap_or(0), ctx.doc.index_of(mid).unwrap_or(0));
-        let opt = MergeOptions { prefer_upper: self.prefer_upper, fixed_on_top: fi > mi, want_warped: false, presentation: self.presentation && self.mode == StitchMode::Projection };
-        let al = al.al.clone();
-        // The pixels are the ones aligned (unchanged since, checked above), so
-        // nothing is pending for them beyond what align already uploaded.
-        self.spawn((fid, mid), (fixed.clone(), moving.clone()), "Merging", move |p| {
-            JobResult::Merged(stitch::merge(stitch::source(&fixed), stitch::source(&moving), &al, opt, p))
+        let fixed_on_top = ctx.doc.index_of(fid) > ctx.doc.index_of(mid);
+        let opt = MergeOptions {
+            prefer: match (self.prefer_upper, fixed_on_top) {
+                (false, _) => "ink",
+                (true, true) => "first",
+                (true, false) => "second",
+            },
+            presentation: self.presentation && self.mode == StitchMode::Projection,
+            // View → GPU filters is off, or there is no GPU.
+            cpu: imged_core::accel::get().is_none(),
+        };
+        let photos = al.photos.clone();
+        self.spawn((fid, mid), photos, "Merging", move |photos, stop, report| {
+            JobResult::Merged(stitch_run::merge(&program, photos, &opt, stop, report))
         });
     }
 
@@ -218,9 +252,9 @@ impl StitchTool {
             }
         };
         let (fid, mid) = job.layers;
-        let sources = job.sources.clone();
+        let photos = job.photos.clone();
         self.job = None;
-        if !Self::unchanged(ctx.doc, (fid, mid), &sources) {
+        if !Self::unchanged(ctx.doc, (fid, mid), &photos) {
             if !matches!(msg, JobResult::Aligned(Err(_)) | JobResult::Merged(Err(_))) {
                 ctx.status.error("A photo changed while stitching, so the result was not used: try again");
             }
@@ -236,27 +270,22 @@ impl StitchTool {
                     al.angle,
                     al.scale
                 ));
-                self.aligned = Some(Aligned { fixed: fid, moving: mid, al: Arc::new(al), sources });
+                self.aligned = Some(Aligned { fixed: fid, moving: mid, al, photos });
                 if self.auto_apply {
                     self.start_merge(ctx);
                 }
             }
-            JobResult::Aligned(Err(e)) | JobResult::Merged(Err(e)) => {
-                if e != stitch::CANCELLED {
-                    ctx.status.error(e);
-                }
-            }
+            JobResult::Aligned(Err(e)) | JobResult::Merged(Err(e)) => ctx.status.error(e),
             JobResult::Merged(Ok(out)) => {
                 let Some(off) = ctx.doc.layer(fid).map(|l| l.offset) else {
                     ctx.status.error("The fixed layer is gone");
                     return false;
                 };
-                let at = |r: imged_core::Rect| (off.0 + r.x, off.1 + r.y);
                 let apply = StitchApply {
                     fixed: fid,
                     moving: mid,
-                    merged_offset: at(out.merged_rect),
-                    merged: Arc::new(out.merged),
+                    merged_offset: (off.0 + out.offset.0, off.1 + out.offset.1),
+                    merged: Arc::new(out.pixels),
                     keep_sources: self.keep_sources,
                 };
                 // Shown again before the stitch (which hides both photos), so
@@ -287,7 +316,7 @@ impl StitchTool {
         }
         if let Some(a) = &self.aligned {
             // Gone, or edited since (undo, a transform, painting): realign.
-            if !Self::unchanged(doc, (a.fixed, a.moving), &a.sources) {
+            if !Self::unchanged(doc, (a.fixed, a.moving), &a.photos) {
                 self.aligned = None;
             }
         }
@@ -304,8 +333,11 @@ impl Tool for StitchTool {
         if self.poll(ctx) {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
         }
-        if !stitch::AVAILABLE {
-            ui.label(RichText::new("This build has no OpenCV: rebuild with `--features stitch` to stitch.").color(Color32::YELLOW));
+        if self.program().is_none() {
+            ui.label(RichText::new(NOT_FOUND).color(Color32::YELLOW)).on_hover_text(
+                "Build it with `cargo build --release -p imged-stitch` (it needs OpenCV). \
+                 imged looks for it next to its own program and in PATH.",
+            );
         }
         let busy = self.busy();
         ui.add_enabled_ui(!busy, |ui| {
@@ -426,11 +458,7 @@ impl Tool for StitchTool {
         }
         if self.picks.len() == 2 {
             // The first photo stays hidden (stitching hides both anyway).
-            if stitch::AVAILABLE {
-                self.start_align(ctx);
-            } else {
-                ctx.status.error("This build has no OpenCV: rebuild with --features stitch");
-            }
+            self.start_align(ctx);
         }
     }
 

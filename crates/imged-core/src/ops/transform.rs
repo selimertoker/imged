@@ -296,7 +296,7 @@ fn resample_axis(
 // ----- homography --------------------------------------------------------
 
 /// 3x3 projective transform, row-major.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Homography(pub [f64; 9]);
 
 impl Homography {

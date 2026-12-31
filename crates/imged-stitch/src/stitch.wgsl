@@ -1,10 +1,10 @@
-// Photo stitching on the GPU (see stitch.rs and imged_core::accel):
+// Photo stitching on the GPU (see gpu.rs):
 //
 // `warp` (StitchWarp): for each output pixel (fixed-layer coordinates,
 // pixel centers at integers), p += flow(p); m = hinv(p - field(p)); the
 // moving layer is sampled bilinearly (premultiplied) at m. With a fixed
 // layer, its pixel is drawn over that, or inside the overlap blended with
-// it. The math follows imged_core::ops::stitch::render_cpu.
+// it. The math follows render_cpu in lib.rs.
 //
 // `analyze` (StitchAnalyze): per 2x2 block of the overlap, the reflectance
 // (darkest channel / background) of both layers, as in analyze_cpu.

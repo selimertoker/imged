@@ -6,16 +6,14 @@
 //! `features`) and added arguments to others, so only functions that are the
 //! same in both are called here: `*_def` variants with required arguments
 //! only, SIFT from whichever module has it, and the model fitting and polygon
-//! code in plain Rust (`stitch_fit.rs`).
+//! code in plain Rust (`fit.rs`).
 
 use opencv::core::{self, KeyPoint, Mat, Point, Size, Vec2f, Vector};
 use opencv::prelude::*;
 use opencv::{imgproc, video};
-use rayon::prelude::*;
 
-use super::fit::{self, Model};
-use super::*;
-use crate::geom::Rect;
+use crate::fit::{self, Model};
+use crate::*;
 
 // OpenCV constants whose module differs between versions (imgproc in 4.x,
 // geometry in 5.x); the values are the same in all of them.
@@ -23,15 +21,6 @@ const DIST_L2: i32 = 2;
 const DIST_MASK_5: i32 = 5;
 
 type R<T> = Result<T, String>;
-
-/// Reports progress; stops with [`CANCELLED`] when asked to.
-fn step(progress: Progress, f: f32, what: &str) -> R<()> {
-    if progress(f, what) {
-        Ok(())
-    } else {
-        Err(CANCELLED.into())
-    }
-}
 
 trait Cv<T> {
     fn cv(self) -> R<T>;
@@ -44,7 +33,7 @@ impl<T> Cv<T> for opencv::Result<T> {
 
 /// Largest long side of the proxies used for matching (full resolution is
 /// only used for the final warp and the overlap analysis). Proxies halve the
-/// layer, so they end up between half this and this.
+/// photo, so they end up between half this and this.
 const WORK: u32 = 3200;
 
 // ----- small single-channel images ----------------------------------------
@@ -114,7 +103,7 @@ fn blur(g: &FImg, sigma: f32) -> R<FImg> {
 fn gray_of(p: &Pixels) -> Gray {
     let (w, h) = (p.width() as usize, p.height() as usize);
     let mut d = vec![0u8; w * h];
-    crate::dispatch!(p, b => d.par_chunks_mut(w.max(1)).enumerate().for_each(|(y, row)| {
+    imged_core::dispatch!(p, b => d.par_chunks_mut(w.max(1)).enumerate().for_each(|(y, row)| {
         for (x, v) in row.iter_mut().enumerate() {
             let q = b.get(x as u32, y as u32);
             let l = 0.299 * q[0] + 0.587 * q[1] + 0.114 * q[2];
@@ -404,9 +393,9 @@ fn quad_mask(w: usize, h: usize, q: &[[f32; 2]; 4]) -> R<Gray> {
 
 // ----- align ---------------------------------------------------------------
 
-/// A layer at working size: a proxy made on the CPU (see
-/// [`crate::ops::proxy::proxy_cpu`]; GPU-made ones differ by rounding, which
-/// would make the alignment depend on the device), so a power of two smaller. Proxy pixel i covers layer pixels [i·f, (i+1)·f).
+/// A photo at working size: a proxy made on the CPU (see
+/// [`imged_core::ops::proxy::proxy_cpu`]; GPU-made ones differ by rounding, which
+/// would make the alignment depend on the device), so a power of two smaller. Proxy pixel i covers photo pixels [i·f, (i+1)·f).
 struct Work {
     /// Luminance on white.
     raw: Gray,
@@ -416,20 +405,20 @@ struct Work {
 }
 
 impl Work {
-    fn new(src: Source) -> R<Work> {
+    fn new(src: &Pixels) -> R<Work> {
         // CPU proxies, so the GPU and the CPU path match on the same features.
-        let p = crate::ops::proxy::proxy_cpu(src.pixels, WORK);
+        let p = imged_core::ops::proxy::proxy_cpu(src, WORK);
         let raw = gray_of(&p.pixels);
         let flat = flatten_light(&raw)?;
         Ok(Work { raw, flat, f: p.factor as f64 })
     }
 
-    /// Layer (pixel-center) coordinates → working coordinates.
+    /// Photo (pixel-center) coordinates → working coordinates.
     fn to_work(&self, p: [f64; 2]) -> [f64; 2] {
         [(p[0] + 0.5) / self.f - 0.5, (p[1] + 0.5) / self.f - 0.5]
     }
 
-    /// Working coordinates → layer coordinates.
+    /// Working coordinates → photo coordinates.
     fn to_layer(&self, p: [f64; 2]) -> [f64; 2] {
         [(p[0] + 0.5) * self.f - 0.5, (p[1] + 0.5) * self.f - 0.5]
     }
@@ -439,7 +428,7 @@ impl Work {
         [q[0] as f32, q[1] as f32]
     }
 
-    /// The homography taking layer coordinates to working ones.
+    /// The homography taking photo coordinates to working ones.
     fn scale(&self) -> Homography {
         let s = 1.0 / self.f;
         Homography([s, 0.0, 0.5 * s - 0.5, 0.0, s, 0.5 * s - 0.5, 0.0, 0.0, 1.0])
@@ -495,14 +484,14 @@ fn corners(w: usize, h: usize) -> [[f64; 2]; 4] {
 }
 
 pub(super) fn align(
-    fixed: Source,
-    moving: Source,
+    fixed: &Arc<Pixels>,
+    moving: &Arc<Pixels>,
     seed_fixed: [f32; 2],
     seed_moving: [f32; 2],
     mode: StitchMode,
     progress: Progress,
 ) -> R<Alignment> {
-    step(progress, 0.02, "Preparing the images")?;
+    progress(0.02, "Preparing the images");
     let (wa, wb) = rayon::join(|| Work::new(fixed), || Work::new(moving));
     let (wa, wb) = (wa?, wb?);
     let (ga, gb) = (&wa.flat, &wb.flat);
@@ -512,26 +501,26 @@ pub(super) fn align(
     // Projected document: find the projected area on both photos.
     let (mut quad_a, mut quad_b) = (None, None);
     if mode == StitchMode::Projection {
-        step(progress, 0.08, "Finding the projected area")?;
+        progress(0.08, "Finding the projected area");
         quad_a = find_projection(&wa.raw, pa0)?;
         quad_b = find_projection(&wb.raw, pb0)?;
         if quad_a.is_none() || quad_b.is_none() {
-            return Err("Could not find the projected area around the clicked point. Try \"Board\" mode, or click inside the brightest (projected) part.".into());
+            return Err("Could not find the projected area around the given point. Try without projection mode, or pick a point inside the brightest (projected) part.".into());
         }
     }
 
-    step(progress, 0.12, "Matching the clicked letters")?;
+    progress(0.12, "Matching the two letters");
     let sn = snap(ga, gb, pa0, pb0)?;
     if sn.score < 0.3 {
         return Err(format!(
-            "The clicked spots don't look alike (match {:.0}%). Click the same letter or symbol on both layers.",
+            "The two points don't look alike (match {:.0}%). Pick the same letter or symbol on both photos.",
             sn.score.max(0.0) * 100.0
         ));
     }
     let s = sim(sn.angle, sn.scale, pb0, sn.at);
     let mut h = Homography([s[0], s[1], s[2], s[3], s[4], s[5], 0.0, 0.0, 1.0]);
 
-    step(progress, 0.2, "Finding features")?;
+    progress(0.2, "Finding features");
     // Only where the photos can overlap, judging by the clicked letters (with
     // a wide margin: the similarity found there is only exact near them).
     let crop_b = h.inverse().and_then(|hi| {
@@ -550,11 +539,11 @@ pub(super) fn align(
     let (fa, fb) = rayon::join(|| features_in(ga, mask_a.as_ref(), crop_a), || features_in(gb, mask_b.as_ref(), crop_b));
     let (fa, fb) = (fa?, fb?);
     if fa.pts.len() < 8 || fb.pts.len() < 8 {
-        return Err("Too few details to match on these layers".into());
+        return Err("Too few details to match on these photos".into());
     }
     let grid = PointGrid::new(&fa.pts, ga.w, ga.h, 24.0);
 
-    step(progress, 0.55, "Matching outward from the clicked letters")?;
+    progress(0.55, "Matching outward from the letters");
     let diag = (ga.w as f32).hypot(ga.h as f32);
     let (mut r, mut tol) = (diag * 0.06, diag * 0.02);
     let mut fitted = false;
@@ -578,10 +567,10 @@ pub(super) fn align(
         tol = (tol * 0.6).max(6.0);
     }
     if !fitted {
-        return Err("Could not find matching letters around the clicked point".into());
+        return Err("Could not find matching letters around the given points".into());
     }
 
-    step(progress, 0.75, "Fitting the residual field")?;
+    progress(0.75, "Fitting the residual field");
     // Final matches over the whole image, kept where they agree with their neighbors.
     let all: Vec<usize> = (0..fb.pts.len()).collect();
     let pairs = guided(&h, &fa, &fb, &grid, &all, 6.0);
@@ -631,7 +620,7 @@ pub(super) fn align(
         .collect();
     let good: Vec<usize> = (0..pairs.len()).filter(|&k| consistent[k]).collect();
     if good.len() < 8 {
-        return Err(format!("Only {} matching points were found; the layers may not overlap enough", good.len()));
+        return Err(format!("Only {} matching points were found; the photos may not overlap enough", good.len()));
     }
 
     // Smooth field by normalized convolution on a padded grid.
@@ -649,7 +638,7 @@ pub(super) fn align(
     }
     let (nx, ny, den) = (blur(&nx, sigma)?, blur(&ny, sigma)?, blur(&den, sigma)?);
     let prior = 0.02 * den.d.iter().fold(0.0f32, |a, &b| a.max(b));
-    // To layer coordinates: node (i, j) sits at working (i − pad, j − pad)·cellw.
+    // To photo coordinates: node (i, j) sits at working (i − pad, j − pad)·cellw.
     let fa_ = wa.f as f32;
     let o = wa.to_layer32([-(pad as f32) * cellw, -(pad as f32) * cellw]);
     let field = Field {
@@ -660,9 +649,9 @@ pub(super) fn align(
         d: (0..gw * gh).map(|i| [nx.d[i] / (den.d[i] + prior) * fa_, ny.d[i] / (den.d[i] + prior) * fa_]).collect(),
     };
 
-    // Layer homography: fixed = S_a⁻¹ · h · S_b (S: layer → working).
+    // Photo homography: fixed = S_a⁻¹ · h · S_b (S: photo → working).
     let hf = wa.scale().inverse().ok_or("degenerate scale")?.mul(&h).mul(&wb.scale());
-    check_plausible(&hf, moving.pixels.width(), moving.pixels.height())?;
+    check_plausible(&hf, moving.width(), moving.height())?;
     let matches: Vec<([f32; 2], [f32; 2])> = good.iter().map(|&k| (wa.to_layer32(dst[k]), wb.to_layer32(fb.pts[pairs[k].0]))).collect();
     let at = wa.to_layer(sn.at);
     let al = Alignment {
@@ -685,7 +674,7 @@ pub(super) fn align(
         .collect();
     errs.sort_by(f32::total_cmp);
     let residual = errs.get(errs.len() / 2).copied().unwrap_or(0.0);
-    step(progress, 1.0, "Aligned")?;
+    progress(1.0, "Aligned");
     Ok(Alignment { residual, ..al })
 }
 
@@ -704,20 +693,20 @@ fn check_plausible(h: &Homography, w: u32, ht: u32) -> R<()> {
         }
     }
     if lo <= 0.0 || lo / hi < 0.15 {
-        return Err("The alignment came out implausibly stretched. Click a letter nearer the middle of the overlap, or check that it is the same letter on both photos.".into());
+        return Err("The alignment came out implausibly stretched. Pick a letter nearer the middle of the overlap, or check that it is the same letter on both photos.".into());
     }
     Ok(())
 }
 
 // ----- merge ---------------------------------------------------------------
 
-/// Center of grid cell g (cells of `cell` pixels from 0) in layer coordinates.
+/// Center of grid cell g (cells of `cell` pixels from 0) in photo coordinates.
 fn cell_center(cell: f32, g: i32) -> f32 {
     g as f32 * cell + (cell - 1.0) / 2.0
 }
 
 /// Background (paper/board color) around the overlap `o`, on a grid of
-/// `cell`-pixel cells in fixed-layer coordinates, from per-cell colors
+/// `cell`-pixel cells in fixed-photo coordinates, from per-cell colors
 /// (`None` where a cell has no valid pixels), with strokes removed by a
 /// closing. Returned as a grid image with the RGB in the first channels.
 fn background(o: Rect, cell: u32, k: i32, color: impl Fn(i32, i32) -> Option<[f32; 3]> + Sync) -> R<Grid4> {
@@ -743,8 +732,8 @@ fn background(o: Rect, cell: u32, k: i32, color: impl Fn(i32, i32) -> Option<[f3
     })
 }
 
-/// The fixed layer's background, from its proxy (cells = proxy pixels).
-fn bg_fixed(p: &crate::ops::proxy::Proxy, map: &Mapping, o: Rect, k: i32) -> R<Grid4> {
+/// The fixed photo's background, from its proxy (cells = proxy pixels).
+fn bg_fixed(p: &imged_core::ops::proxy::Proxy, map: &Mapping, o: Rect, k: i32) -> R<Grid4> {
     let f = p.factor;
     background(o, f, k, |gx, gy| {
         let c = (cell_center(f as f32, gx), cell_center(f as f32, gy));
@@ -756,11 +745,11 @@ fn bg_fixed(p: &crate::ops::proxy::Proxy, map: &Mapping, o: Rect, k: i32) -> R<G
     })
 }
 
-/// The moving layer's background in fixed-layer coordinates (on `cell`-pixel
+/// The moving photo's background in fixed-photo coordinates (on `cell`-pixel
 /// cells), sampled from its proxy through `map`.
-fn bg_moving(p: &crate::ops::proxy::Proxy, map: &Mapping, o: Rect, k: i32, cell: u32) -> R<Grid4> {
+fn bg_moving(p: &imged_core::ops::proxy::Proxy, map: &Mapping, o: Rect, k: i32, cell: u32) -> R<Grid4> {
     let fm = p.factor as f32;
-    crate::dispatch!(&p.pixels, b => background(o, cell, k, |gx, gy| {
+    imged_core::dispatch!(&p.pixels, b => background(o, cell, k, |gx, gy| {
         let m = map.to_moving(cell_center(cell as f32, gx), cell_center(cell as f32, gy))?;
         let q = b.sample_bilinear((m[0] + 0.5) / fm, (m[1] + 0.5) / fm);
         (q[3] >= 0.5).then_some([q[0], q[1], q[2]])
@@ -821,7 +810,7 @@ fn bilerp(g: &FImg, x: f32, y: f32, scale: f32, off: f32) -> f32 {
 
 /// Dense residual motion between the fixed and the warped moving crop (half
 /// size images), smoothed and trusted only near ink, as a field in
-/// fixed-layer coordinates.
+/// fixed-photo coordinates.
 fn dense_flow(a2: &Gray, b2: &Gray, both2: &[bool], rect: Rect) -> R<Field> {
     let (hw, hh) = (a2.w, a2.h);
     if hw < 16 || hh < 16 {
@@ -1009,7 +998,11 @@ fn find_regions(an: &Analysis, bga: &Grid4, bgb: &Grid4, o: Rect, k: i32, opt: M
     // point from the photo where it is farther from the edge.
     let on_edge = |l: usize| edges.is_some_and(|e| if sum_a[l] >= sum_b[l] { edge_a[l] } else { edge_b[l] } < e.margin);
     let keep: Vec<bool> = (0..n).map(|l| l > 0 && sum_a[l].max(sum_b[l]) >= min_px && !on_edge(l)).collect();
-    let take_a: Vec<bool> = (0..n).map(|l| if opt.prefer_upper { opt.fixed_on_top } else { sum_a[l] >= sum_b[l] }).collect();
+    let take_a: Vec<bool> = (0..n).map(|l| match opt.prefer {
+        Prefer::Ink => sum_a[l] >= sum_b[l],
+        Prefer::First => true,
+        Prefer::Second => false,
+    }).collect();
     let count = keep.iter().filter(|v| **v).count();
     if std::env::var_os("IMGED_STITCH_DEBUG").is_some() {
         for l in (1..n).filter(|&l| sum_a[l].max(sum_b[l]) >= min_px) {
@@ -1020,14 +1013,14 @@ fn find_regions(an: &Analysis, bga: &Grid4, bgb: &Grid4, o: Rect, k: i32, opt: M
     Ok(Regions { lab, keep, take_a, count })
 }
 
-pub(super) fn merge(fixed: Source, moving: Source, al: &Alignment, opt: MergeOptions, progress: Progress) -> R<StitchOutput> {
+pub(super) fn merge(fixed: &Arc<Pixels>, moving: &Arc<Pixels>, al: &Alignment, opt: MergeOptions, progress: Progress) -> R<StitchOutput> {
     let mut map = Mapping::new(al)?;
-    let (fw, fh) = (fixed.pixels.width(), fixed.pixels.height());
+    let (fw, fh) = (fixed.width(), fixed.height());
     let fixed_area = match al.quad_fixed {
         Some(q) => bbox(q.into_iter()).unwrap_or_default().intersect(&Rect::from_size(fw, fh)),
         None => Rect::from_size(fw, fh),
     };
-    let mq = al.quad_moving.unwrap_or_else(|| rect_quad(moving.pixels.width(), moving.pixels.height()));
+    let mq = al.quad_moving.unwrap_or_else(|| rect_quad(moving.width(), moving.height()));
     let big = fw.max(fh) as i32;
     let limit = Rect::from_corners(-3 * big / 2, -3 * big / 2, fw as i32 + 3 * big / 2, fh as i32 + 3 * big / 2);
     let edge: Vec<[f32; 2]> = outline(mq)
@@ -1035,23 +1028,23 @@ pub(super) fn merge(fixed: Source, moving: Source, al: &Alignment, opt: MergeOpt
         .map(|p| al.forward(p[0], p[1]).map(|q| q.map(|v| v.clamp(-1e7, 1e7))))
         .collect::<Option<_>>()
         .ok_or("The alignment puts part of the photo behind the horizon; try aligning again from another letter")?;
-    let warped_area = bbox(edge.into_iter()).ok_or("The aligned layer lands outside the image")?.intersect(&limit);
+    let warped_area = bbox(edge.into_iter()).ok_or("The aligned photo lands outside the image")?.intersect(&limit);
     let canvas = fixed_area.union(&warped_area);
     let ov = fixed_area.intersect(&warped_area);
     if ov.is_empty() {
-        return Err("The layers don't overlap after aligning".into());
+        return Err("The photos don't overlap after aligning".into());
     }
     // Real context around the overlap (8 px: two quarter-size cells), so
     // the feathering sees where each photo ends.
     let o = Rect::new(ov.x - 8, ov.y - 8, ov.w + 16, ov.h + 16);
     let k = ((fw.max(fh) / 120).max(15)) as i32 | 1;
 
-    step(progress, 0.05, "Lighting")?;
+    progress(0.05, "Lighting");
     // Backgrounds from quarter-size CPU proxies (the same on every device).
     let side = |p: &Pixels| p.width().max(p.height()).div_ceil(4).max(1);
     let (pa, pb) = rayon::join(
-        || crate::ops::proxy::proxy_cpu(fixed.pixels, side(fixed.pixels)),
-        || crate::ops::proxy::proxy_cpu(moving.pixels, side(moving.pixels)),
+        || imged_core::ops::proxy::proxy_cpu(fixed, side(fixed)),
+        || imged_core::ops::proxy::proxy_cpu(moving, side(moving)),
     );
     let cell = pa.factor;
     let bga = bg_fixed(&pa, &map, o, k)?;
@@ -1059,9 +1052,9 @@ pub(super) fn merge(fixed: Source, moving: Source, al: &Alignment, opt: MergeOpt
 
     // The full-size work (warping, dividing by the background) happens in
     // `analyze` (on the GPU when there is one); only half-size maps come back.
-    step(progress, 0.2, "Comparing the photos")?;
+    progress(0.2, "Comparing the photos");
     let an0 = analyze(fixed, moving, &map, o, &bga, &bgb0);
-    step(progress, 0.35, "Refining the alignment")?;
+    progress(0.35, "Refining the alignment");
     {
         // Only where both photos show the same thing: ink that is in one
         // photo only would be "matched" to whatever is near it in the other.
@@ -1072,19 +1065,19 @@ pub(super) fn merge(fixed: Source, moving: Source, al: &Alignment, opt: MergeOpt
         map.flow = Some(dense_flow(&a2, &b2, &both2, o)?);
     }
     drop(an0);
-    step(progress, 0.5, "Comparing the photos")?;
+    progress(0.5, "Comparing the photos");
     let bgb = bg_moving(&pb, &map, o, k, cell)?;
     drop((pa, pb));
     let an = analyze(fixed, moving, &map, o, &bga, &bgb);
 
     // ---- where the photos disagree (at half size)
-    step(progress, 0.65, "Finding differences")?;
+    progress(0.65, "Finding differences");
     let (hw, hh) = (an.w, an.h);
     let present = opt.presentation && al.quad_fixed.is_some() && al.quad_moving.is_some();
     let edges = match (present, al.quad_fixed) {
         (true, Some(qa)) => {
             let r = bbox(qa.into_iter()).unwrap_or_default();
-            let reach = 0.1 * r.w.min(r.h) as f32; // a tenth of the screen (fixed-layer pixels)
+            let reach = 0.1 * r.w.min(r.h) as f32; // a tenth of the screen (fixed-photo pixels)
             let qb = mq.map(|p| al.forward(p[0], p[1]).unwrap_or(p));
             let (ia, ib) = (inner_edges(&qa, &qb, reach), inner_edges(&qb, &qa, reach));
             let grid = |e: &[([f32; 2], [f32; 2])]| FImg {
@@ -1112,7 +1105,7 @@ pub(super) fn merge(fixed: Source, moving: Source, al: &Alignment, opt: MergeOpt
     drop((creg, sel));
 
     // ---- feathering across the overlap (at quarter size)
-    step(progress, 0.75, "Blending")?;
+    progress(0.75, "Blending");
     let (qw, qh) = (hw.div_ceil(2), hh.div_ceil(2));
     let dist = |v: &[bool]| -> R<FImg> {
         let g = Gray { w: qw, h: qh, d: (0..qw * qh).map(|q| v[((q / qw) * 2 + 1).min(hh - 1) * hw + ((q % qw) * 2 + 1).min(hw - 1)] as u8 * 255).collect() };
@@ -1158,8 +1151,8 @@ pub(super) fn merge(fixed: Source, moving: Source, al: &Alignment, opt: MergeOpt
     let blend = Blend { rect: o, bg_fixed: bga, bg_moving: bgb, weights };
 
     // ---- the result: one pass over the canvas (on the GPU when there is one)
-    step(progress, 0.85, "Rendering")?;
-    let depth = fixed.pixels.depth().max(moving.pixels.depth());
+    progress(0.85, "Rendering");
+    let depth = fixed.depth().max(moving.depth());
     let mut merged = render(Some(fixed), moving, &map, Some(&blend), canvas, depth);
     drop(blend);
     if let Some(c) = fill {
@@ -1169,6 +1162,6 @@ pub(super) fn merge(fixed: Source, moving: Source, al: &Alignment, opt: MergeOpt
         let r = warped_area.intersect(&canvas);
         (render_warped(moving, &map, r), r)
     });
-    step(progress, 1.0, "Done")?;
+    progress(1.0, "Done");
     Ok(StitchOutput { merged, merged_rect: canvas, warped, conflicts })
 }

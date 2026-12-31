@@ -5,8 +5,6 @@
 //! - Proxies: small copies of layers made by halving them on the GPU
 //!   ([`Gpu::proxy`]), and brought to the CPU with [`Gpu::read_proxy`].
 //! - [`filters`]: convolution and resizing as compute shaders.
-//! - [`stitch`]: photo stitching's warp (homography + correction fields) as
-//!   a compute shader, reading the layers from the store.
 //!
 //! [`Gpu`] implements `imged_core::accel::Accelerator` (through
 //! [`Gpu::register`]), so imged-core uses it when it is there and its own
@@ -15,12 +13,11 @@
 //! [`Gpu::headless`].
 
 pub mod filters;
-pub mod stitch;
 pub mod store;
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use imged_core::accel::{Accelerator, AxisWeights, ImageData, ImageOut, StitchAnalyze, StitchWarp};
+use imged_core::accel::{Accelerator, AxisWeights, ImageData, ImageOut};
 use imged_core::ops::convolve::Kernel;
 use imged_core::ops::proxy::Proxy;
 use imged_core::pixels::Changes;
@@ -44,7 +41,6 @@ pub struct Gpu {
     pub queue: wgpu::Queue,
     adapter: String,
     filters: Option<filters::Filters>,
-    stitch: Option<stitch::StitchPipe>,
     store: Mutex<Store>,
 }
 
@@ -63,7 +59,6 @@ impl Gpu {
         Arc::new(Gpu {
             adapter: format!("{} ({:?})", info.name, info.backend),
             filters: filters::Filters::new(adapter, device, queue),
-            stitch: if compute { stitch::StitchPipe::new(device, queue, store.layout()) } else { None },
             store: Mutex::new(store),
             device: device.clone(),
             queue: queue.clone(),
@@ -113,21 +108,6 @@ impl Gpu {
         self.store().proxy(px, pending, max_side)
     }
 
-    /// Photo stitching's warp (see `imged_core::accel::StitchWarp`); `None`
-    /// without compute shaders or when a layer is too large for a texture.
-    pub fn stitch_warp(&self, job: &StitchWarp) -> Option<Pixels> {
-        let pipe = self.stitch.as_ref()?;
-        let textures = stitch::StitchPipe::textures(&mut self.store(), job)?;
-        pipe.run(textures, job)
-    }
-
-    /// Photo stitching's overlap analysis (see `imged_core::accel::StitchAnalyze`).
-    pub fn stitch_analyze(&self, job: &StitchAnalyze) -> Option<Vec<u32>> {
-        let pipe = self.stitch.as_ref()?;
-        let textures = stitch::StitchPipe::textures(&mut self.store(), &job.warp)?;
-        pipe.run_analyze(textures, job)
-    }
-
     /// Brings a proxy to the CPU in the layer's depth (8-bit, 16-bit or
     /// 32-bit float), straight alpha, without conversion. Waits for the GPU.
     pub fn read_proxy(&self, p: &GpuProxy) -> Option<Proxy> {
@@ -158,14 +138,6 @@ impl Accelerator for Accel {
     fn proxy(&self, px: &Arc<Pixels>, pending: Option<Changes>, max_side: u32) -> Option<Proxy> {
         let p = self.0.proxy(px, pending, max_side)?;
         self.0.read_proxy(&p)
-    }
-
-    fn stitch_warp(&self, job: &StitchWarp) -> Option<Pixels> {
-        self.0.stitch_warp(job)
-    }
-
-    fn stitch_analyze(&self, job: &StitchAnalyze) -> Option<Vec<u32>> {
-        self.0.stitch_analyze(job)
     }
 }
 

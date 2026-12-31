@@ -19,6 +19,7 @@ mod text;
 mod resize;
 mod rotate;
 mod stitch;
+mod stitch_run;
 mod warp;
 
 use eframe::egui::{self, CursorIcon, Key, Painter, Ui};
