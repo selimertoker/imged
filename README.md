@@ -223,7 +223,8 @@ stitch more than two.
   between the photos: click inside the projected (brightest) area. Only that
   area is aligned and kept, so the board and wall, which did not move with
   the document, are left out. It is outlined in yellow after aligning.
-* **Presentation (experimental)** (uses projection alignment) is for slides
+* **Keep window bars out of the document (experimental)** (a checkbox; turns on
+  Projection; `--presentation` on the command line) is for slides
   or a document scrolled between the photos, where the window around it
   (title bar, scroll bars, the taskbar) stays put on the screen. In the
   overlap, each point comes from the photo where it is farther from the

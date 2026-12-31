@@ -324,11 +324,11 @@ impl Tool for StitchTool {
                 }
             });
             if ui
-                .checkbox(&mut self.presentation, "Presentation (experimental)")
+                .checkbox(&mut self.presentation, "Keep window bars out of the document (experimental)")
                 .on_hover_text(
-                    "A presentation or document scrolled between the photos (projection alignment): the window frame, title bar, \
-                     scroll bars and taskbar of one photo are left out where they would cover the document of the other, \
-                     and the area around the document is filled with its background color.",
+                    "For a projected presentation or document scrolled between the photos. Lines the photos up like Projection, \
+                     but where they overlap, one photo's title bar, scroll bar or taskbar doesn't show inside the other's document. \
+                     The area around the document is filled with its background color.",
                 )
                 .changed()
                 && self.presentation
