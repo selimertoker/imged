@@ -1,18 +1,36 @@
 //! Resize tool: drag the corners of the active layer/group (or the selection,
 //! or the whole image, following the Transform section's "Apply to").
 //!
-//! With "Move all corners" (the default) the frame stays a rectangle: a
-//! dragged corner scales it from the opposite corner, obeying "Keep ratio",
-//! and the size can also be typed. Without it, each corner moves on its own
-//! (free warp). Dragging inside moves the frame. Changes are previewed live
-//! and applied with Apply / Enter (or when switching tools).
+//! * **Resize**: the frame stays a rectangle: a dragged corner scales it
+//!   from the opposite corner, obeying "Keep ratio", and the size can also be
+//!   typed. Dragging inside moves the frame.
+//! * **Free warp**: each corner moves on its own and takes the image along.
+//! * **To rectangle**: the corners are only markers. They are put on the
+//!   corners of something in the image (a page, a screen); applying makes
+//!   that area the whole rectangle.
+//!
+//! The first two are previewed live. All are applied with Apply / Enter (or
+//! when switching tools).
 
 use eframe::egui::{self, Color32, CursorIcon, Painter, RichText, Stroke, StrokeKind, Ui};
-use imged_core::ops::transform::{live_resize_to, live_warp, rect_corners, scope_pivot, effective_scope, ResizeFilter, Scope};
+use imged_core::ops::transform::{
+    effective_scope, is_convex_quad, live_resize_to, live_warp, rect_corners, rectified_size, scope_pivot, ResizeFilter, Scope,
+};
+use imged_core::command::Outcome;
 use imged_core::{Command, Document, Rect, Vec2};
 
 use super::{PointerEvent, PointerKind, Tool, ToolCtx, ToolKind};
 use crate::view::ViewXform;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    /// The frame stays a rectangle.
+    Resize,
+    /// Each corner moves on its own, warping the image.
+    Warp,
+    /// The corners mark an area that becomes the rectangle when applied.
+    Rectangle,
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Grab {
@@ -21,18 +39,21 @@ enum Grab {
 }
 
 pub struct ResizeTool {
-    /// Move every corner (resize) instead of one (free warp).
-    resize_mode: bool,
+    mode: Mode,
+    /// "To rectangle": the typed size (else it follows the markers).
+    rect_size: Option<(u32, u32)>,
     filter: ResizeFilter,
     /// Current frame (TL, TR, BR, BL) in canvas coords, when changed.
     quad: Option<[Vec2; 4]>,
     /// The pivot rectangle (and scope) the frame started from.
     base: Rect,
     base_scope: Scope,
+    /// The whole photo the markers are on.
+    photo: Rect,
     grab: Option<Grab>,
     hover: Option<Grab>,
     /// What the shown preview was computed for.
-    previewed: Option<([Vec2; 4], bool, ResizeFilter, Scope)>,
+    previewed: Option<([Vec2; 4], Mode, ResizeFilter, Scope)>,
     /// The scope as last seen by `options_ui`, for pointer handling.
     scope: Scope,
 }
@@ -40,11 +61,13 @@ pub struct ResizeTool {
 impl Default for ResizeTool {
     fn default() -> Self {
         ResizeTool {
-            resize_mode: true,
+            mode: Mode::Resize,
+            rect_size: None,
             filter: ResizeFilter::Bicubic,
             quad: None,
             base: Rect::default(),
             base_scope: Scope::Layer,
+            photo: Rect::default(),
             grab: None,
             hover: None,
             previewed: None,
@@ -52,6 +75,15 @@ impl Default for ResizeTool {
         }
     }
 }
+
+/// The photo something is marked on: the layer (also for a selection) or the
+/// whole image.
+fn photo_of(doc: &Document, scope: Scope) -> Rect {
+    scope_pivot(doc, if effective_scope(doc, scope) == Scope::Image { Scope::Image } else { Scope::Layer })
+}
+
+/// Outline of markers no rectangle can be made from.
+const FOLDED: Color32 = Color32::from_rgb(235, 70, 60);
 
 fn corners_of(r: Rect) -> [Vec2; 4] {
     rect_corners(r.w as f32, r.h as f32).map(|p| p + Vec2::new(r.x as f32, r.y as f32))
@@ -98,8 +130,9 @@ impl ResizeTool {
         if let Some((i, _)) = best {
             return Some(Grab::Corner(i));
         }
-        // Moving the whole frame means nothing when resizing the whole image.
-        if self.resize_mode && self.whole_image(doc) {
+        // Moving the whole frame means nothing when resizing the whole image,
+        // and markers are placed one by one.
+        if self.mode == Mode::Rectangle || (self.mode == Mode::Resize && self.whole_image(doc)) {
             return None;
         }
         inside(p, &q).then_some(Grab::Whole(p))
@@ -110,24 +143,26 @@ impl ResizeTool {
         if self.quad.is_none() {
             self.base = scope_pivot(doc, self.scope);
             self.base_scope = self.scope;
+            self.photo = photo_of(doc, self.scope);
             self.quad = Some(corners_of(self.base));
         }
     }
 
     fn preview(&mut self, ctx: &mut ToolCtx) {
-        let Some(q) = self.quad.filter(|_| self.changed()) else {
+        // Markers don't change the image until they are applied.
+        let Some(q) = self.quad.filter(|_| self.mode != Mode::Rectangle && self.changed()) else {
             if self.previewed.take().is_some() {
                 ctx.doc.clear_preview();
             }
             return;
         };
-        let key = (q, self.resize_mode, self.filter, self.scope);
+        let key = (q, self.mode, self.filter, self.scope);
         if self.previewed == Some(key) {
             return;
         }
         self.previewed = Some(key);
         // Drawn by the renderer from a description: cheap at any size.
-        let fx = if self.resize_mode {
+        let fx = if self.mode == Mode::Resize {
             live_resize_to(ctx.doc, bounds(&q), self.filter, self.scope)
         } else {
             live_warp(ctx.doc, q, self.scope)
@@ -136,11 +171,24 @@ impl ResizeTool {
     }
 
     fn changed(&self) -> bool {
-        self.quad.is_some_and(|q| q != corners_of(self.base))
+        self.quad.is_some_and(|q| {
+            q != corners_of(self.base) || (self.mode == Mode::Rectangle && self.target_size(&q) != (self.base.w, self.base.h))
+        })
+    }
+
+    /// "To rectangle": the size the marked area gets.
+    fn target_size(&self, q: &[Vec2; 4]) -> (u32, u32) {
+        self.rect_size.unwrap_or_else(|| rectified_size(q, self.photo))
+    }
+
+    /// The markers are placed so that no rectangle can be made from them.
+    fn folded(&self, q: &[Vec2; 4]) -> bool {
+        self.mode == Mode::Rectangle && !is_convex_quad(q)
     }
 
     fn reset(&mut self, ctx: &mut ToolCtx) {
         self.quad = None;
+        self.rect_size = None;
         self.grab = None;
         if self.previewed.take().is_some() {
             ctx.doc.clear_preview();
@@ -149,7 +197,13 @@ impl ResizeTool {
 
     fn apply(&mut self, ctx: &mut ToolCtx) {
         let changed = self.changed();
+        if self.quad.is_some_and(|q| self.folded(&q)) {
+            ctx.status.error("Can't make a rectangle: the markers need to form a four-sided shape with every corner pointing outwards");
+            return;
+        }
         let Some(q) = self.quad.take() else { return };
+        let (w, h) = self.target_size(&q);
+        self.rect_size = None;
         self.grab = None;
         if self.previewed.take().is_some() {
             ctx.doc.clear_preview();
@@ -158,12 +212,15 @@ impl ResizeTool {
             return;
         }
         let scope = self.base_scope;
-        let cmd = if self.resize_mode {
-            Command::ResizeTo { rect: bounds(&q), filter: self.filter, scope }
-        } else {
-            Command::Warp { quad: q, scope }
+        let cmd = match self.mode {
+            Mode::Resize => Command::ResizeTo { rect: bounds(&q), filter: self.filter, scope },
+            Mode::Warp => Command::Warp { quad: q, scope },
+            Mode::Rectangle => Command::Rectify { quad: q, w, h, scope },
         };
-        ctx.exec(cmd);
+        let done = ctx.exec(cmd);
+        if self.mode == Mode::Rectangle && done == Some(Outcome::Unchanged) {
+            ctx.status.error(format!("Can't make a {w} × {h} px rectangle from this area"));
+        }
     }
 
     /// Resize mode: corner `i` goes to `p`, the opposite corner stays.
@@ -247,6 +304,48 @@ impl ResizeTool {
             self.quad = Some(corners_of(r));
         }
     }
+
+    /// "To rectangle": the size of the result.
+    fn rectangle_fields(&mut self, ui: &mut Ui, ctx: &mut ToolCtx) {
+        let (w0, h0) = match &self.quad {
+            Some(q) => self.target_size(q),
+            None => {
+                let r = scope_pivot(ctx.doc, self.scope);
+                (r.w.max(1), r.h.max(1))
+            }
+        };
+        let (mut w, mut h) = (w0, h0);
+        let keep = ctx.settings.keep_ratio;
+        let mut set = None;
+        ui.horizontal(|ui| {
+            let rw = crate::ui::grab::drag_value(ui, egui::DragValue::new(&mut w).range(1..=65536).suffix(" px").update_while_editing(false));
+            if rw.changed() {
+                let nh = if keep { ((w as f64 * h0 as f64 / w0 as f64).round() as u32).max(1) } else { h0 };
+                set = Some((w, nh));
+            }
+            ui.label("×");
+            let rh = crate::ui::grab::drag_value(ui, egui::DragValue::new(&mut h).range(1..=65536).suffix(" px").update_while_editing(false));
+            if rh.changed() {
+                let nw = if keep { ((h as f64 * w0 as f64 / h0 as f64).round() as u32).max(1) } else { w0 };
+                set = Some((nw, h));
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut ctx.settings.keep_ratio, "Keep ratio");
+            let base = if self.quad.is_some() { self.base } else { scope_pivot(ctx.doc, self.scope) };
+            if ui.small_button("Same as now").on_hover_text(format!("Keep the current size, {} × {} px", base.w, base.h)).clicked() {
+                set = Some((base.w, base.h));
+            }
+            let auto = egui::Button::new("From markers").small();
+            if ui.add_enabled(self.rect_size.is_some(), auto).on_hover_text("The real proportions of the marked area, worked out from the perspective of an uncropped photo").clicked() {
+                self.rect_size = None;
+            }
+        });
+        if set.is_some() && !scope_pivot(ctx.doc, self.scope).is_empty() {
+            self.begin(ctx.doc);
+            self.rect_size = set;
+        }
+    }
 }
 
 impl Tool for ResizeTool {
@@ -263,23 +362,35 @@ impl Tool for ResizeTool {
                 self.reset(ctx);
             }
         }
-        let was = self.resize_mode;
-        ui.checkbox(&mut self.resize_mode, "Move all corners (resize)")
-            .on_hover_text("Off: each corner moves on its own (free warp / perspective)");
-        if was != self.resize_mode {
+        let was = self.mode;
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.mode, Mode::Resize, "Resize").on_hover_text("The corners move together and keep a rectangle");
+            ui.selectable_value(&mut self.mode, Mode::Warp, "Free warp")
+                .on_hover_text("Each corner moves on its own and takes the image along");
+            ui.selectable_value(&mut self.mode, Mode::Rectangle, "To rectangle")
+                .on_hover_text("Mark the corners of something in the image, like a page photographed at an angle. Applying straightens it and cuts off the rest.");
+        });
+        if was != self.mode {
             self.reset(ctx);
         }
-        if self.resize_mode {
+        if self.mode == Mode::Resize {
             self.size_fields(ui, ctx);
+        } else if self.mode == Mode::Rectangle {
+            self.rectangle_fields(ui, ctx);
+            if self.quad.is_some_and(|q| self.folded(&q)) {
+                ui.label(RichText::new("The markers need to form a four-sided shape with every corner pointing outwards.").small().color(FOLDED));
+            } else {
+                ui.label(RichText::new("Drag the markers to the corners of the area to keep, then apply.").small().weak());
+            }
         } else if let Some(q) = self.quad {
             let b = bounds(&q);
             ui.label(RichText::new(format!("{} × {} at {}, {}", b.w, b.h, b.x, b.y)).small());
         }
-        if self.resize_mode && self.whole_image(ctx.doc) {
+        if self.mode != Mode::Warp && self.whole_image(ctx.doc) {
             ui.label(RichText::new("Resizes the whole image and the canvas.").small().weak());
         }
         ui.horizontal(|ui| {
-            let can = self.changed();
+            let can = self.changed() && !self.quad.is_some_and(|q| self.folded(&q));
             if ui.add_enabled(can, egui::Button::new("Apply")).on_hover_text("Enter").clicked() {
                 self.apply(ctx);
             }
@@ -303,7 +414,7 @@ impl Tool for ResizeTool {
             PointerKind::Drag => {
                 let (Some(grab), Some(q)) = (self.grab, self.quad) else { return };
                 let new = match grab {
-                    Grab::Corner(i) if self.resize_mode => self.resize_corner(i, ev.pos, ctx.settings.keep_ratio, q),
+                    Grab::Corner(i) if self.mode == Mode::Resize => self.resize_corner(i, ev.pos, ctx.settings.keep_ratio, q),
                     Grab::Corner(i) => {
                         let mut q = q;
                         q[i] = ev.pos;
@@ -330,12 +441,19 @@ impl Tool for ResizeTool {
 
     fn overlay(&self, painter: &Painter, view: &ViewXform, doc: &Document) {
         let q = self.frame(doc);
-        let accent = Color32::from_rgb(0, 160, 255);
+        let accent = if self.folded(&q) { FOLDED } else { Color32::from_rgb(0, 160, 255) };
         let pts: Vec<_> = q.iter().chain(std::iter::once(&q[0])).map(|p| view.to_screen(*p)).collect();
         painter.add(egui::Shape::line(pts, Stroke::new(1.5, accent)));
         for (i, p) in q.iter().enumerate() {
             let c = view.to_screen(*p);
             let active = matches!(self.hover, Some(Grab::Corner(j)) if j == i) || matches!(self.grab, Some(Grab::Corner(j)) if j == i);
+            if self.mode == Mode::Rectangle {
+                // Open in the middle, to see what the corner is placed on.
+                for (radius, width, color) in [(8.0, 4.0, Color32::BLACK), (8.0, 2.0, if active { accent } else { Color32::WHITE })] {
+                    painter.circle_stroke(c, radius, Stroke::new(width, color));
+                }
+                continue;
+            }
             let r = egui::Rect::from_center_size(c, egui::vec2(10.0, 10.0));
             painter.rect_filled(r, 1.0, if active { accent } else { Color32::WHITE });
             painter.rect_stroke(r, 1.0, Stroke::new(1.0, Color32::BLACK), StrokeKind::Inside);
@@ -352,6 +470,8 @@ impl Tool for ResizeTool {
 
     fn deactivate(&mut self, ctx: &mut ToolCtx) {
         self.apply(ctx);
+        // Nothing stays behind when it couldn't be applied.
+        self.reset(ctx);
     }
 
     fn uses_snapping(&self) -> bool {
@@ -367,11 +487,23 @@ impl Tool for ResizeTool {
     }
 
     fn status(&self) -> Option<String> {
-        let b = bounds(&self.quad?);
+        let q = self.quad?;
+        if self.mode == Mode::Rectangle {
+            let (w, h) = self.target_size(&q);
+            return Some(format!("becomes {w} × {h} px"));
+        }
+        let b = bounds(&q);
         Some(format!("{} × {} px", b.w, b.h))
     }
 
     fn sync_prefs(&mut self, p: &mut crate::persist::Prefs, load: bool) {
-        p.bool(load, "resize.all_corners", &mut self.resize_mode);
+        let (mut resize, mut rectangle) = (self.mode != Mode::Warp, self.mode == Mode::Rectangle);
+        p.bool(load, "resize.all_corners", &mut resize);
+        p.bool(load, "resize.to_rectangle", &mut rectangle);
+        self.mode = match (rectangle, resize) {
+            (true, _) => Mode::Rectangle,
+            (_, true) => Mode::Resize,
+            _ => Mode::Warp,
+        };
     }
 }

@@ -46,6 +46,9 @@ pub enum Command {
     /// Free transform: the pivot rectangle is warped onto `quad` (canvas
     /// coords; corners top-left, top-right, bottom-right, bottom-left).
     Warp { quad: [Vec2; 4], scope: Scope },
+    /// The area marked by `quad` (canvas coords; same corner order) becomes a
+    /// `w` × `h` rectangle; what is outside it is cut off.
+    Rectify { quad: [Vec2; 4], w: u32, h: u32, scope: Scope },
     /// Scale so the pivot rectangle becomes `rect`.
     ResizeTo { rect: Rect, filter: ResizeFilter, scope: Scope },
 
@@ -178,6 +181,7 @@ impl Command {
             Command::Tilt { .. } => "Tilt".into(),
             Command::Shear { .. } => "Shear".into(),
             Command::Warp { .. } => "Transform".into(),
+            Command::Rectify { .. } => "Resize to rectangle".into(),
             Command::ResizeTo { .. } => "Resize layer".into(),
             Command::SplitChannels => "Split channels".into(),
             Command::MergeChannels(_) => "Merge channels".into(),
@@ -465,6 +469,9 @@ impl Command {
             Command::MergeChannels(ids) => changed(doc.merge_channels(ids)),
             Command::Reorder(order) => changed(doc.set_order(order)),
             Command::Warp { quad, scope } => changed(transform::warp_targets(doc, "Warp", *quad, *scope)),
+            Command::Rectify { quad, w, h, scope } => {
+                changed(transform::plan_rectify(doc, *quad, (*w, *h), *scope).is_some_and(|p| p.apply(doc)))
+            }
             Command::ResizeTo { rect, filter, scope } => {
                 changed(transform::plan_resize_to(doc, *rect, *filter, *scope).is_some_and(|p| p.apply(doc)))
             }

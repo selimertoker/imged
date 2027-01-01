@@ -945,6 +945,121 @@ pub fn plan_warp(doc: &Document, label: &'static str, quad: [Vec2; 4], scope: Sc
     })
 }
 
+/// Whether the corners form a proper four-sided shape: convex, not folded
+/// over itself and not flat. (Turned or mirrored is fine.)
+pub fn is_convex_quad(q: &[Vec2; 4]) -> bool {
+    let turn = |i: usize| {
+        let (a, b, c) = (q[i], q[(i + 1) % 4], q[(i + 2) % 4]);
+        let (u, v) = (b - a, c - b);
+        // The sine of the turn, so the size of the shape doesn't matter.
+        (u.x * v.y - u.y * v.x) / (u.len() * v.len()).max(1e-6)
+    };
+    let t: [f32; 4] = std::array::from_fn(turn);
+    t.iter().all(|s| *s > 1e-3) || t.iter().all(|s| *s < -1e-3)
+}
+
+/// The longer of each pair of opposite sides (width, height).
+fn quad_sides(quad: &[Vec2; 4]) -> (f64, f64) {
+    let side = |a: usize, b: usize| (quad[a] - quad[b]).len() as f64;
+    (side(0, 1).max(side(3, 2)).max(1.0), side(0, 3).max(side(1, 2)).max(1.0))
+}
+
+/// The size for making a marked area a rectangle: its real proportions, and
+/// large enough to keep all detail. `photo` is the whole photo's area.
+///
+/// Seen at an angle, a page's sides don't show its proportions, but how they
+/// converge tells how the page is tilted (Zhang & He, "Whiteboard scanning
+/// and image enhancement"). This assumes an uncropped photo: the camera
+/// looked at its middle. The zoom is worked out from the corners too, when
+/// both pairs of sides converge enough; else a phone's usual one is assumed.
+pub fn rectified_size(quad: &[Vec2; 4], photo: Rect) -> (u32, u32) {
+    let (sw, sh) = quad_sides(quad);
+    let px = |v: f64| (v.round() as u32).max(1);
+    let (w, h) = match real_ratio(quad, photo) {
+        Some(r) => {
+            let w = sw.max(sh * r);
+            (w, w / r)
+        }
+        None => (sw, sh),
+    };
+    // Something no camera would see: don't make a giant of it.
+    if w * h > 6.0 * sw * sh { (px(sw), px(sh)) } else { (px(w), px(h)) }
+}
+
+/// Width / height of the rectangle seen as `quad`.
+fn real_ratio(quad: &[Vec2; 4], photo: Rect) -> Option<f64> {
+    let size = photo.w.max(photo.h) as f64;
+    if size <= 0.0 || !is_convex_quad(quad) {
+        return None;
+    }
+    // In units of the photo's longer side, from its middle.
+    let c = rect_center(photo);
+    let q = quad.map(|p| Vec2::new((p.x - c.x) / size as f32, (p.y - c.y) / size as f32));
+    let m = Homography::from_points(rect_corners(1.0, 1.0), q)?.0;
+    // The page's directions across (a) and down (b), as the camera saw them.
+    let (a, b) = ([m[0], m[3], m[6]], [m[1], m[4], m[7]]);
+    // They are perpendicular, which gives the focal length.
+    let f2 = -(a[0] * b[0] + a[1] * b[1]) / (a[2] * b[2]);
+    let converge = (a[2] * b[2]).abs() > 2e-3;
+    let f2 = if converge && (0.25..=16.0).contains(&f2) { f2 } else { 0.8 * 0.8 };
+    let len2 = |v: [f64; 3]| (v[0] * v[0] + v[1] * v[1]) / f2 + v[2] * v[2];
+    let r = (len2(a) / len2(b)).sqrt();
+    (r.is_finite() && r > 0.0).then_some(r)
+}
+
+/// The opposite of [`plan_warp`]: the area marked by `quad` (canvas coords,
+/// corners TL, TR, BR, BL) becomes a `size` rectangle, its corners the
+/// rectangle's corners. What was outside it is cut off. The whole image
+/// becomes the rectangle; a layer or selection is centered on the marked area.
+/// `None` when the corners don't form a convex shape.
+pub fn plan_rectify(doc: &Document, quad: [Vec2; 4], size: (u32, u32), scope: Scope) -> Option<Plan> {
+    const MAX_AREA: u64 = 400_000_000;
+    let pivot = scope_pivot(doc, scope);
+    let (w, h) = size;
+    if pivot.is_empty() || w == 0 || h == 0 || !is_convex_quad(&quad) {
+        return None;
+    }
+    let image = effective_scope(doc, scope) == Scope::Image;
+    let at = if image {
+        (0, 0)
+    } else {
+        let c = (quad[0] + quad[1] + quad[2] + quad[3]) * 0.25;
+        ((c.x - w as f32 / 2.0).round() as i32, (c.y - h as f32 / 2.0).round() as i32)
+    };
+    // Shrinking: sampled at the marked area's own size, then resized with a
+    // proper filter.
+    let natural = quad_sides(&quad);
+    let (sw, sh) = (w.max(natural.0.round() as u32), h.max(natural.1.round() as u32));
+    if sw as u64 * sh as u64 > MAX_AREA {
+        return None;
+    }
+    let inv = Homography::from_points(rect_corners(sw as f32, sh as f32), quad)?;
+    let piece = |px: &Pixels, off: (i32, i32)| {
+        let (pw, ph) = (px.width() as f32, px.height() as f32);
+        let out = map_pixels!(px, b => warp_inverse(b, Rect::from_size(sw, sh), true, |x, y| {
+            let (x, y) = inv.apply(x, y)?;
+            let (x, y) = (x - off.0 as f32, y - off.1 as f32);
+            // No fading to transparent along the layer's own border.
+            let inside = x >= 0.0 && y >= 0.0 && x <= pw && y <= ph;
+            Some(if inside { (x.max(0.5).min(pw - 0.5), y.max(0.5).min(ph - 0.5)) } else { (x, y) })
+        }));
+        if (sw, sh) == (w, h) { out } else { map_pixels!(&out, b => resize(b, w, h, ResizeFilter::Bicubic)) }
+    };
+    let label = "Resize to rectangle";
+    if image {
+        let layers = scope_layers(doc, scope)
+            .iter()
+            .filter_map(|id| doc.layer(*id))
+            .map(|l| {
+                let (px, off) = trimmed(piece(&l.pixels, l.offset), at);
+                (l.id, px, off)
+            })
+            .collect();
+        return Some(Plan { label, layers, canvas: Some(Rect::from_size(w, h)), selection: None });
+    }
+    plan_pieces(doc, scope, label, false, |px, off, _| Some((piece(px, off), at)))
+}
+
 pub fn rotate_free(doc: &mut Document, degrees: f32, smooth: bool, scope: Scope, center: Option<Vec2>) -> bool {
     plan_rotate(doc, degrees, smooth, scope, center).is_some_and(|p| p.apply(doc))
 }
@@ -1008,6 +1123,112 @@ mod tests {
                 assert!(worst < 0.05, "selection {sel}: differs by {worst}");
             }
         }
+    }
+
+    /// Warping a picture onto a quad and then making that quad a rectangle
+    /// gives the picture back, without what surrounds it.
+    #[test]
+    fn rectify_undoes_a_warp() {
+        let color = |u: f32, v: f32| [0.2 + 0.6 * u, 0.2 + 0.6 * v, 0.5 + 0.3 * (u - v), 1.0];
+        let quad = [Vec2::new(40.0, 30.0), Vec2::new(150.0, 45.0), Vec2::new(165.0, 130.0), Vec2::new(25.0, 110.0)];
+        let to_uv = Homography::from_points(quad, rect_corners(1.0, 1.0)).unwrap();
+        // The "photo": the picture in perspective, on black.
+        let photo = Buffer::<f32>::from_fn(200, 160, |x, y| match to_uv.apply(x as f32 + 0.5, y as f32 + 0.5) {
+            Some((u, v)) if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) => color(u, v),
+            _ => [0.0, 0.0, 0.0, 1.0],
+        });
+        let check = |px: &Pixels, (w, h): (u32, u32)| {
+            assert_eq!((px.width(), px.height()), (w, h));
+            // (The outermost pixels mix with the black around.)
+            for y in 3..h - 3 {
+                for x in 3..w - 3 {
+                    let want = color((x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32);
+                    let got = px.get(x, y);
+                    assert!((0..4).all(|k| (got[k] - want[k]).abs() < 0.02), "{x},{y}: {got:?}, not {want:?}");
+                }
+            }
+        };
+        for scope in [Scope::Layer, Scope::Image, Scope::Selection] {
+            // Its own size, stretched, and shrunk.
+            for size in [(141, 89), (300, 90), (60, 40)] {
+                let mut d = Document::from_pixels(Pixels::F32(photo.clone()), "photo");
+                if scope == Scope::Selection {
+                    d.selection = Some(std::sync::Arc::new(Mask::full(d.canvas_rect())));
+                }
+                assert!(plan_rectify(&d, quad, size, scope).unwrap().apply(&mut d));
+                check(&d.layers[0].pixels, size);
+                let canvas = if scope == Scope::Image { size } else { (200, 160) };
+                assert_eq!((d.width, d.height), canvas);
+                assert!(d.undo());
+                assert_eq!((d.width, d.height), (200, 160));
+                assert!(matches!(&*d.layers[0].pixels, Pixels::F32(b) if *b == photo));
+            }
+        }
+    }
+
+    /// The proportions of a tilted page are found from its corners.
+    #[test]
+    fn rectified_size_finds_proportions() {
+        let photo = Rect::new(20, 10, 4000, 3000);
+        // A camera `focal` (in photo widths) looking at an A4 page turned
+        // around all three axes, somewhere off the middle.
+        let shot = |focal: f32, rx: f32, ry: f32, rz: f32| {
+            [(-1.05, -1.485), (1.05, -1.485), (1.05, 1.485), (-1.05, 1.485)].map(|(x, y): (f32, f32)| {
+                let p = Vec2::new(x, y).rotate(rz.to_radians());
+                let yz = Vec2::new(p.y, 0.0).rotate(rx.to_radians());
+                let xz = Vec2::new(p.x, yz.y).rotate(ry.to_radians());
+                let (x, y, z) = (xz.x + 0.3, yz.x - 0.2, xz.y + 6.0 * focal);
+                let f = focal * 4000.0;
+                Vec2::new(2020.0 + f * x / z, 1510.0 + f * y / z)
+            })
+        };
+        let ratio = |q: [Vec2; 4]| {
+            let (w, h) = rectified_size(&q, photo);
+            let (sw, sh) = quad_sides(&q);
+            assert!(w as f64 + 1.0 >= sw && h as f64 + 1.0 >= sh, "{w}x{h} loses detail of {sw}x{sh}");
+            w as f64 / h as f64 / (2.1 / 2.97)
+        };
+        for focal in [0.7, 1.0, 2.0] {
+            // Both pairs of sides converge: exact, whatever the zoom.
+            for (rx, ry, rz) in [(35.0, 30.0, 10.0), (-45.0, 25.0, -20.0), (20.0, -50.0, 5.0)] {
+                let r = ratio(shot(focal, rx, ry, rz));
+                assert!((r - 1.0).abs() < 0.02, "focal {focal}, tilt {rx} {ry} {rz}: off by {r}");
+            }
+            // Straight on, turned in the picture only.
+            assert!((ratio(shot(focal, 0.0, 0.0, 30.0)) - 1.0).abs() < 0.01);
+        }
+        // Tilted one way only, the zoom can't be known: close for a phone.
+        for (rx, ry) in [(40.0, 0.0), (0.0, 40.0)] {
+            let r = ratio(shot(0.75, rx, ry, 0.0));
+            assert!((r - 1.0).abs() < 0.08, "tilt {rx} {ry}: off by {r}");
+        }
+        // Unmoved markers keep the size.
+        let c = rect_corners(4000.0, 3000.0).map(|p| p + Vec2::new(20.0, 10.0));
+        assert_eq!(rectified_size(&c, photo), (4000, 3000));
+    }
+
+    #[test]
+    fn rectify_keeps_borders_and_refuses_folded_corners() {
+        let px = Pixels::filled(crate::Depth::U8, 40, 30, [0.2, 0.4, 0.6, 1.0]);
+        let d = Document::from_pixels(px, "photo");
+        // Two corners left on the image's own corners: opaque to the edge.
+        let q = [Vec2::new(0.0, 0.0), Vec2::new(40.0, 0.0), Vec2::new(33.0, 27.0), Vec2::new(4.0, 30.0)];
+        let p = plan_rectify(&d, q, (80, 60), Scope::Image).unwrap();
+        let (_, px, off) = &p.layers[0];
+        assert_eq!((px.width(), px.height(), *off), (80, 60, (0, 0)));
+        assert!((0..60).all(|y| (0..80).all(|x| px.get(x, y)[3] == 1.0)));
+        // Crossed, dented and flat shapes have no rectangle.
+        for bad in [
+            [q[1], q[0], q[2], q[3]],
+            [q[0], q[1], Vec2::new(10.0, 5.0), q[3]],
+            [q[0], Vec2::new(10.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(30.0, 0.0)],
+            [q[0], q[0], q[2], q[3]],
+        ] {
+            assert!(!is_convex_quad(&bad), "{bad:?}");
+            assert!(plan_rectify(&d, bad, (10, 10), Scope::Layer).is_none());
+        }
+        // Marked turned by 90° (a page lying on its side) is fine.
+        assert!(is_convex_quad(&[q[1], q[2], q[3], q[0]]));
     }
 
     fn numbered(w: u32, h: u32) -> Buffer<f32> {

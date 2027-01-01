@@ -130,7 +130,7 @@ impl ToolKind {
                 "Click inside a picture surrounded by a solid-color outline or background to select the inside."
             }
             ToolKind::Resize => {
-                "Drag a corner to resize, drag inside to move, or type a size. Untick \"Move all corners\" to warp freely. Enter applies."
+                "Drag a corner to resize, drag inside to move, or type a size. Free warp moves each corner on its own; To rectangle straightens the area you mark with the corners. Enter applies."
             }
             ToolKind::Rotate => "Drag on the canvas or set the angle; the anchor is the point it turns around. Enter applies.",
             ToolKind::Tilt => "Drag an edge handle to tilt in 3D around the opposite edge.",

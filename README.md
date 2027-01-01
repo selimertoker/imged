@@ -55,6 +55,9 @@ Press F1 for all keyboard shortcuts.
   are painted, without changing those pixels.
 * **Apply to** sets whether transforms and filters change the layer, the whole
   image or the selection. Painting isn't limited to the selection yet.
+* **Resize → To rectangle** straightens something photographed at an angle:
+  put the corner markers on the corners of a page or a screen, and it becomes
+  the whole picture. The rest is cut off.
 * **Edit with ImageMagick…** runs any ImageMagick or GraphicsMagick command on
   the chosen layers or the image.
 * **Stitch photos** joins overlapping photos of a whiteboard or of a projected
