@@ -4,6 +4,8 @@ description = "A simple, layer-based image editor"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+# What `cargo run` starts (imged-stitch is a program too).
+default-run = "imged"
 
 [dependencies]
 imged-core = { path = "../imged-core", default-features = false }

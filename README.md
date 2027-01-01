@@ -10,16 +10,21 @@ everywhere and HDR support.
 Requires Rust 1.95 or newer.
 
 ```sh
+cargo build --release      # imged and imged-stitch, in target/release
 cargo run --release -- [image] [more images as layers…]
-cargo build --release -p imged-stitch   # optional: photo stitching
 ```
+
+`imged-stitch` does the photo stitching and needs OpenCV. To leave it out, put
+a `#` before its line in `default-members` in `Cargo.toml`. `cargo run` alone
+doesn't build it.
 
 | For | Debian/Ubuntu | Fedora | Arch |
 |---|---|---|---|
 | HEIC/HEIF | `libheif-dev` | `libheif-devel` | `libheif` |
-| Opening AVIF (`--features avif-decode`) | `libdav1d-dev` | `libdav1d-devel` | `dav1d` |
+| Opening AVIF | `libdav1d-dev` | `libdav1d-devel` | `dav1d` |
 | imged-stitch (also needs the two above) | `libopencv-dev clang libclang-dev` | `opencv-devel clang-devel` | `opencv clang` |
 
+* Without `imged-stitch`, opening AVIF needs `--features avif-decode`.
 * To build without HEIC support, use `--no-default-features --features jxl`.
   If HEIC files don't open or save, install libheif's `libde265` and `x265`
   plugins (`libheif-plugin-*`).
@@ -93,12 +98,11 @@ imged looks for `imged-stitch` next to its own program, in `PATH` and in
 Run the tests with:
 
 ```sh
-cargo test --workspace
+cargo test
 ```
 
-Plain `cargo build` and `cargo test` leave out `imged-stitch`, which needs
-OpenCV. It uses `imged-core` and `imged-gpu`, so include it after changing
-those.
+`imged-stitch` uses `imged-core` and `imged-gpu`. If you left it out of the
+build, test with `cargo test --workspace` after changing those.
 
 `vendor/ag-psd` is the `ag-psd` crate with a small fix, so other programs
 accept 16 and 32-bit projects.
