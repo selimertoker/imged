@@ -26,6 +26,8 @@ cargo run --release -p imged -- [image] [more images as layers…]
   or RGBA, uncompressed, exact at every depth). Opening AVIF needs the system
   `dav1d` library: build with `--features avif-decode`. Saving AVIF works
   without it.
+* Photos open the way image viewers show them: turned or mirrored as their
+  metadata (the EXIF orientation) says.
 * **HEIC/HEIF** goes through the system **libheif** (default `heif` feature):
   building needs `libheif-dev` (Debian/Ubuntu), `libheif-devel` (Fedora) or
   `libheif` (Arch). Opening needs libheif's HEVC decoder (libde265 plugin) and
@@ -229,8 +231,7 @@ stitch more than two.
   between the photos: click inside the projected (brightest) area. Only that
   area is aligned and kept, so the board and wall, which did not move with
   the document, are left out. It is outlined in yellow after aligning.
-* **Keep window bars out of the document (experimental)** (a checkbox; turns on
-  Projection) is for slides
+* **Try to remove borders** (a checkbox; turns on Projection) is for slides
   or a document scrolled between the photos, where the window around it
   (title bar, scroll bars, the taskbar) stays put on the screen. In the
   overlap, each point comes from the photo where it is farther from the
@@ -255,14 +256,15 @@ imged-stitch left.jpg right.jpg -p 3470,1630 1965,1775 -o board.png
 
 `-p` gives the pixel position of the same letter on the first and on the
 second photo, as image viewers show it. It opens and saves every format imged
-does, PSD included (`imged-stitch --help` lists them). JPEGs and TIFFs are
-turned the way the camera was held. Formats without transparency get a white
-background.
+does, PSD included (`imged-stitch --help` lists them). The photos
+are turned as their metadata says before anything else, so for a phone photo
+that is stored sideways, `0,0` is the top left corner you see, not the first
+pixel in the file. Formats without transparency get a white background.
 
 | Option | |
 |---|---|
 | `--projection` | A projected document, scrolled between the photos |
-| `--presentation` | **Keep window bars out of the document** (experimental; turns on `--projection`) |
+| `--presentation` | **Try to remove borders** (turns on `--projection`) |
 | `--prefer ink`, `first` or `second` | Which photo to show where they differ (default: the one with ink) |
 | `--warped IMAGE` | Also save the second photo as it was fitted onto the first |
 | `--cpu` | Don't use the GPU |

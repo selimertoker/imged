@@ -75,7 +75,7 @@ pub struct StitchTool {
     picks: Vec<Pick>,
     mode: StitchMode,
     prefer_upper: bool,
-    /// Experimental: a scrolled presentation (implies projection alignment).
+    /// "Try to remove borders": a scrolled presentation (implies projection alignment).
     presentation: bool,
     keep_sources: bool,
     /// Merge as soon as the layers are aligned.
@@ -356,7 +356,7 @@ impl Tool for StitchTool {
                 }
             });
             if ui
-                .checkbox(&mut self.presentation, "Keep window bars out of the document (experimental)")
+                .checkbox(&mut self.presentation, "Try to remove borders")
                 .on_hover_text(
                     "For a projected presentation or document scrolled between the photos. Lines the photos up like Projection, \
                      but where they overlap, one photo's title bar, scroll bar or taskbar doesn't show inside the other's document. \

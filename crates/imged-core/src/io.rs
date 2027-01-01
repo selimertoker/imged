@@ -24,6 +24,7 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 
 use image::codecs::pnm::{PnmEncoder, PnmSubtype, SampleEncoding};
+use image::metadata::Orientation;
 use image::{DynamicImage, ImageBuffer, ImageDecoder, ImageFormat};
 
 use crate::buffer::Buffer;
@@ -107,17 +108,10 @@ pub fn lacks_alpha(ext: &str) -> bool {
     matches!(ext, "jpg" | "jpeg" | "hdr" | "pfm" | "ppm" | "pgm" | "pbm" | "pnm")
 }
 
+/// Opens an image the way viewers show it: turned or mirrored as its metadata
+/// says (the EXIF orientation that cameras write). Nothing else of the
+/// metadata is kept, so a saved image isn't turned a second time.
 pub fn load(path: &Path) -> Result<Loaded, String> {
-    load_with(path, false)
-}
-
-/// Like [`load`], but turned the way the camera was held (the EXIF
-/// orientation), as image viewers show it. (HEIC and JPEG XL always are.)
-pub fn load_upright(path: &Path) -> Result<Loaded, String> {
-    load_with(path, true)
-}
-
-fn load_with(path: &Path, upright: bool) -> Result<Loaded, String> {
     let ext = extension(path);
     if ext == "pfm" {
         let f = File::open(path).map_err(|e| e.to_string())?;
@@ -148,16 +142,20 @@ fn load_with(path: &Path, upright: bool) -> Result<Loaded, String> {
     if reader.format() == Some(ImageFormat::Avif) && !cfg!(feature = "avif-decode") {
         return Err("AVIF decoding needs imged built with the `avif-decode` feature (requires libdav1d)".into());
     }
-    let mut reader = reader;
+    let linear = matches!(ext.as_str(), "exr" | "hdr");
+    Ok(Loaded { pixels: decode(reader)?, linear })
+}
+
+/// Decodes a file of the `image` crate and applies its orientation. (The
+/// HEIC and JPEG XL decoders do that themselves.)
+fn decode<R: std::io::BufRead + std::io::Seek>(mut reader: image::ImageReader<R>) -> Result<Pixels, String> {
     reader.no_limits();
     let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
-    let turn = if upright { decoder.orientation().ok() } else { None };
+    // Broken metadata shouldn't keep the image from opening.
+    let turn = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let mut img = DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
-    if let Some(turn) = turn {
-        img.apply_orientation(turn);
-    }
-    let linear = matches!(ext.as_str(), "exr" | "hdr");
-    Ok(Loaded { pixels: from_dynamic(img), linear })
+    img.apply_orientation(turn);
+    Ok(from_dynamic(img))
 }
 
 /// JPEG XL signature (bare codestream or container).
@@ -182,8 +180,7 @@ pub fn load_bytes(bytes: &[u8]) -> Result<Pixels, String> {
     if is_heif_bytes(bytes) {
         return heif::decode(bytes);
     }
-    let img = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
-    Ok(from_dynamic(img))
+    decode(image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().map_err(|e| e.to_string())?)
 }
 
 pub fn from_dynamic(img: DynamicImage) -> Pixels {
@@ -382,6 +379,43 @@ mod tests {
         write_pfm(&mut data, &b).unwrap();
         let r = read_pfm(&mut std::io::Cursor::new(data)).unwrap();
         assert_eq!(r, b);
+    }
+
+    #[test]
+    fn opens_photos_upright() {
+        use image::ImageEncoder;
+        // Stored lying down, 48x32, with a white bottom left corner. The
+        // orientation 6 (turn clockwise) brings that corner to the top left.
+        let stored = image::RgbImage::from_fn(48, 32, |x, y| image::Rgb([if x < 16 && y >= 16 { 255 } else { 0 }; 3]));
+        let exif = |orientation: u8| {
+            let mut e = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
+            e.extend([orientation, 0, 0, 0, 0, 0, 0, 0]);
+            e
+        };
+        let jpeg = |orientation| {
+            let mut data = Vec::new();
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut data, 100);
+            enc.set_exif_metadata(exif(orientation)).unwrap();
+            enc.write_image(&stored, 48, 32, image::ExtendedColorType::Rgb8).unwrap();
+            data
+        };
+        let p = std::env::temp_dir().join(format!("imged-upright-{}.jpg", std::process::id()));
+        std::fs::write(&p, jpeg(6)).unwrap();
+        for px in [load(&p).unwrap().pixels, load_bytes(&jpeg(6)).unwrap()] {
+            assert_eq!((px.width(), px.height()), (32, 48));
+            assert!(px.get(0, 0)[0] > 0.9 && px.get(31, 0)[0] < 0.1 && px.get(0, 47)[0] < 0.1);
+        }
+        // Saved upright, without the old orientation: not turned again.
+        let px = load(&p).unwrap().pixels;
+        save(&p, &px.to_f32(), Depth::U8, [1.0; 4]).unwrap();
+        let again = load(&p).unwrap().pixels;
+        std::fs::remove_file(&p).ok();
+        assert_eq!((again.width(), again.height()), (32, 48));
+        assert!(again.get(0, 0)[0] > 0.9);
+        // The normal orientation, and a meaningless one.
+        for o in [1, 99] {
+            assert_eq!(load_bytes(&jpeg(o)).unwrap().width(), 48);
+        }
     }
 
     #[test]

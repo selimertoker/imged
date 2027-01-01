@@ -102,7 +102,7 @@ struct MergeArgs {
     /// in between)
     #[arg(long, value_enum, default_value_t = PreferArg::Ink)]
     prefer: PreferArg,
-    /// Experimental, for a projected document (turns on --projection): keep one
+    /// Try to remove borders, for a projected document (turns on --projection): keep one
     /// photo's title bar and taskbar out of the other's document, and fill
     /// around the document with its background color
     #[arg(long)]

@@ -10,12 +10,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::Alignment;
 
-/// Opens a photo, the way up it was taken. The layers of a PSD are flattened.
+/// Opens a photo the way viewers show it (see [`io::load`]). The layers of a PSD are flattened.
 pub fn load(path: &Path) -> Result<Arc<Pixels>, String> {
     let px = if io::is_project(path) {
         io::psd::load(path).map(|doc| Pixels::F32(flatten(&doc)).convert(doc.max_depth()))
     } else {
-        io::load_upright(path).map(|l| l.pixels)
+        io::load(path).map(|l| l.pixels)
     };
     px.map(Arc::new).map_err(|e| format!("Couldn't open {}: {e}", path.display()))
 }

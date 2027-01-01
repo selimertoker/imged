@@ -18,6 +18,8 @@ opt-level = 3
 
 [profile.release]
 opt-level = 3
+# Leaves out the symbol table (smaller programs; panics still say file:line).
+strip = true
 
 # ag-psd with a one-line fix: 4-byte padding of the 16/32-bit layer block
 # (see vendor/ag-psd/src/writer.rs, "imged patch").
